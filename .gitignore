@@ -1,0 +1,61 @@
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Environment and private local configuration
+.env
+.env.*
+!.env.example
+*.local
+*.local.*
+*.secret
+*.secrets
+*.credentials
+credentials/
+secrets/
+
+# Keys, certificates, and authentication/session material
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.csr
+*.token
+*.tokens
+*.cookie
+*.cookies
+*.session
+*.sessions
+auth.json
+credentials.json
+token.json
+feishu-cli-*.png
+
+# Local database, cache, and runtime state
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.jsonl
+.DS_Store
+*.log
+
+# Generated or local-only output
+dist/
+outputs/
+.skill-build/
+
+# Local source acquisitions: retained locally, never executed or committed
+vendor_sources/
+
+# Local campaign/customer data, rendered assets, authorization records, and scripts
+campaign-preflight/
+
+# Local Codex/Lark agent instructions; not required by the application runtime
+.agents/

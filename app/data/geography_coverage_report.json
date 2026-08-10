@@ -1,0 +1,22 @@
+{
+  "policy": "UN_M49_CN_ALIGNED",
+  "total_public_country_options": 191,
+  "countries_with_level_1": 190,
+  "countries_without_level_1": 1,
+  "LEVEL1_AVAILABLE": 190,
+  "LEVEL1_NOT_APPLICABLE": 1,
+  "LEVEL1_DATA_MISSING": 0,
+  "LEVEL1_COVERAGE_PERCENT": 100.0,
+  "public_registry_coverage_percent": 99.5,
+  "LEVEL1_DATA_MISSING_COUNTRIES": [],
+  "LEVEL1_NOT_APPLICABLE_COUNTRIES": [
+    {
+      "code": "VA",
+      "name": "Vatican City",
+      "reason": "Vatican City is a city-state with no meaningful separate public Level-1 selector."
+    }
+  ],
+  "entity_count": 5164,
+  "source_country_or_territory_count": 249,
+  "source_subdivision_count": 5046
+}

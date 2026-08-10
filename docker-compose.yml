@@ -1,0 +1,8 @@
+services:
+  outreach:
+    build: .
+    environment:
+      DATABASE_PATH: /app/data/outreach.db
+      LIVE_SEND: "false"
+    volumes:
+      - ./data:/app/data

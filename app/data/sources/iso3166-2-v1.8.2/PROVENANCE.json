@@ -1,0 +1,19 @@
+{
+  "source_repository": "amckenna41/iso3166-2",
+  "source_version": "1.8.2",
+  "source_url": "https://github.com/amckenna41/iso3166-2",
+  "license": "MIT",
+  "imported_at": "2026-08-10T02:40:58.182239+00:00",
+  "source_archive_sha256": "8a19721b1db68c53ebc9cb30ceebe0fe02c1a8afd011664f7ea8d912f0bf7d84",
+  "data_sha256": "dd85d8e6c72aa1ddaa64e806b3e108a057e514f5fb90fac830bb6e0a64bc8125",
+  "license_sha256": "3b5d3d72410bc9f9313676069772a17b1103578c6c49f6560748517508a9cb30",
+  "data_member": "iso3166-2/iso3166_2/iso3166-2.json",
+  "license_member": "iso3166-2/LICENSE",
+  "expected_structure": {
+    "country_or_territory_count": 249,
+    "parent_count": 1456,
+    "root_subdivision_count": 3590,
+    "subdivision_count": 5046,
+    "unique_subdivision_code_count": 5046
+  }
+}

@@ -1,0 +1,181 @@
+# Reusable AI Sales Outreach Agent — Phase 3
+
+A local, non-technical-user Web App for building and reviewing outbound campaigns. It reuses the existing Python `CampaignEngine`, SQLite workflow, research/import providers, reply gate, tracking, analytics, and vendored safety skills.
+
+## Start normally (no Terminal required)
+
+In Finder, double-click:
+
+```text
+scripts/Start Outreach Agent.command
+```
+
+It opens the local dashboard at `http://127.0.0.1:8787`.
+
+Developer/advanced equivalent:
+
+```bash
+python3 -m app web
+# or after installation:
+outreach-agent web
+```
+
+The dashboard binds to localhost only. Use `python3 -m app web --with-tracking` when you want local tracking redirects on port 8080.
+
+## Geography data
+
+Campaign Step 1 uses a bundled, offline typed geography registry at
+`app/data/geography_entities.json`. The Web App never downloads geography data
+at runtime and does not use an AI provider to populate the selector.
+
+### Geography Data Source
+
+- **Primary dataset:** `amckenna41/iso3166-2` pinned source snapshot.
+- **Dataset version:** `1.8.2`.
+- **Source reference:** `https://github.com/amckenna41/iso3166-2`.
+- **License:** MIT; redistribution in this ZIP and commercial product use are
+  permitted subject to the included license notice.
+- **Verified source archive SHA-256:**
+  `8a19721b1db68c53ebc9cb30ceebe0fe02c1a8afd011664f7ea8d912f0bf7d84`.
+- **Verified geography JSON SHA-256:**
+  `dd85d8e6c72aa1ddaa64e806b3e108a057e514f5fb90fac830bb6e0a64bc8125`.
+- **Verified LICENSE SHA-256:**
+  `3b5d3d72410bc9f9313676069772a17b1103578c6c49f6560748517508a9cb30`.
+- **Imported at:** recorded in the generated dataset metadata and
+  `app/data/sources/iso3166-2-v1.8.2/PROVENANCE.json`.
+
+The package vendors only the verified geography JSON, README, MIT LICENSE, and
+generated provenance manifest under `app/data/sources/iso3166-2-v1.8.2/`. It
+does **not** vendor, install, import, or execute code from the upstream project.
+
+### Coverage and UI behavior
+
+Under the product `UN_M49_CN_ALIGNED` display policy, the public Country
+Registry contains **191** options:
+
+- `LEVEL1_AVAILABLE`: **190**
+- `LEVEL1_NOT_APPLICABLE`: **1** — Vatican City (`VA`), a city-state without a
+  meaningful separate public Level-1 selector
+- `LEVEL1_DATA_MISSING`: **0**
+- `LEVEL1_COVERAGE_PERCENT`: **100.0%** of countries where a Level-1 selector
+  is applicable (**99.5%** of all public options have verified Level-1 entries)
+
+Country labels are derived from verified subdivision types, for example
+**States**, **Provinces**, **Departments**, **Prefectures**, **Emirates**, or
+**Territories**. If a country's first-level classifications are genuinely mixed
+or have no reliable user-facing name, the selector uses **Regions**. Custom Area
+remains available for informal areas such as Bay Area, Silicon Valley, and
+Northern England; it is explicitly marked unverified.
+
+Raw source codes and names are not the UI truth. The import pipeline applies
+normalization into the Geography Entity Model and only then applies the display
+policy:
+
+```text
+Pinned source ZIP → validate → normalize → display policy
+→ geography_entities.json → offline Web selector
+```
+
+The policy remains separate from the raw source data. Taiwan is intentionally
+not shown as a peer top-level Country option; `TW` imports normalize to `CN` and
+resolve to the typed `CN-TW` entity (`中国台湾 / Taiwan, China`). `HK` and `MO`
+remain external/interoperability aliases that resolve through the same China
+hierarchy, rather than scattered business-code exceptions.
+
+### Update procedure
+
+Use only a reviewed, pinned ZIP. The update script reads data and provenance
+text from the ZIP without executing upstream code:
+
+```bash
+python3 scripts/update_geography_data.py \
+  --source-zip vendor_sources/iso3166-2_v1.8.2.zip
+python3 scripts/update_geography_data.py --report
+```
+
+Before replacing the offline bundle, the script validates source/version/license
+metadata, archive/data/license hashes, the expected source schema, unique
+subdivision codes, and the parent graph. It then regenerates
+`geography_entities.json`, `geography_coverage_report.json`, and the vendored
+provenance files. Small curated overrides are limited to policy normalization
+and a few lower-level examples; they are not the primary global database.
+
+## Normal user workflow
+
+1. Select **Create Campaign** from the Dashboard — no Settings setup is required first.
+2. Complete the target, geography, research, and outreach steps. In Execution, select an existing reusable resource or add a Fake / Demo sender, **Your Website**, test notification channel, or No-Go list inline without leaving the wizard.
+3. Upload/paste CSV/XLSX research or use manual/import mode with **AI Provider: None**. A customer’s **Official Website** is research data, not a Campaign input.
+4. Add or select **Your Website** once: a Website Name and Website URL for your own company or landing page. Country-specific URL mappings are legacy data only and are not shown or created in the normal UI.
+5. Select a template, generate drafts, and review the Preview. The system generates the campaign slug, safe UTM metadata, resolved destination URL, and one opaque tracking URL per contact. Links record attribution and redirect only to **Your Website**, never to a customer’s Official Website.
+6. Use **Send Test** only after typing `SEND TEST`; it can only target that Campaign’s declared test email.
+7. Use **Settings** later to manage, edit, disable, or review reusable resources. View matching test replies, analytics, and the Human Review queue.
+
+No OpenAI API key is needed for Fake, upload, manual research, templates, previews, test-only fake email, reply fixtures, or analytics.
+
+## Email connector architecture
+
+The Web App uses one test-only `EmailProvider` router. Provider presets include:
+
+- Google / Gmail (Gmail and Google Workspace selection)
+- Microsoft 365 / Outlook
+- Feishu Mail
+- iCloud Mail
+- Yahoo Mail
+- Other SMTP / IMAP
+- Fake / Demo Email
+
+The address suggestion is optional: known consumer domains receive a suggestion, while enterprise domains are never guessed. Provider-specific SMTP/IMAP configuration is stored separately from Campaign business logic.
+
+### OAuth status
+
+**Google and Microsoft OAuth are `OWNER_SETUP_REQUIRED`.** A product owner must create and configure official OAuth app registration, consent/redirect settings, and any tenant policy. This package does not bypass official OAuth requirements and does not claim OAuth is connected.
+
+Where a provider allows it, an operator can instead choose its secure SMTP/IMAP mail-client or app-password method for a restricted real integration test later.
+
+### Credential safety
+
+- The normal Web UX uses macOS Keychain / Local Secure Storage.
+- SQLite stores only an opaque credential reference, never a password, API key, OAuth token, or webhook URL.
+- Submitted secrets are not rendered, logged, or exported by the Web App.
+- `.env` is retained only as advanced/developer compatibility; it is not the normal-user setup path.
+
+## Current safety boundary
+
+`LIVE_SEND=false` remains the required operating mode.
+
+- Customer/lead production sending is hard blocked, including after a campaign is approved.
+- No bulk production campaign can be sent from the Web App.
+- No automatic real follow-up is enabled.
+- Real email adapters are restricted to connection checks, a test send to the exact `Campaign.test_email`, and matching test replies.
+- The recipient check occurs before a real SMTP connection is opened.
+- The router identifies itself as real to `CampaignEngine`, so `start()` fails closed even if a real account is configured.
+- The supplied `fjd-authorized-bulk-email` authorization skill remains a future boundary and is not invoked by Phase 3 for customer delivery.
+- The existing reply gate remains the underlying reply rule engine; the UI does not create a second rule set.
+
+## Notification channels
+
+The UI can save Fake/Demo channels and securely record a user-owned Feishu **test** webhook for future restricted integration. Feishu real test delivery from a Web-saved Keychain reference remains intentionally disabled in this package until a dedicated stored-test connector is enabled and tested. No customer communication is sent through notification channels.
+
+## Verification
+
+All automated tests use Fake providers and fixtures. They do not open SMTP, IMAP, Feishu, OpenAI, or production network connections.
+
+```bash
+python3 -m unittest discover -s tests -v
+DATABASE_PATH=/tmp/outreach-demo.sqlite3 AI_PROVIDER=fake LIVE_SEND=false python3 -m app demo-e2e
+DATABASE_PATH=/tmp/outreach-none.sqlite3 AI_PROVIDER=none LIVE_SEND=false python3 -m app validate
+python3 vendor/fjd-authorized-bulk-email/scripts/self_test_authorization.py
+node vendor/fjd-reply-monitor-feishu/scripts/self_test_shared_rules.js
+```
+
+The Phase 3 test suite includes a no-socket Web E2E: Fake account → website → campaign → CSV research import → template → preview → fake test send → reply fixture → reply gate → analytics, plus the production-send hard block.
+
+## Package
+
+Build a portable, secret-free ZIP:
+
+```bash
+python3 scripts/build_distribution.py
+```
+
+The output is `dist/outreach-agent.zip`. It excludes databases, `.env` files, caches, logs, uploaded data, and local Keychain contents. Clean extraction verifies unit tests, Fake E2E, and no-AI validation.

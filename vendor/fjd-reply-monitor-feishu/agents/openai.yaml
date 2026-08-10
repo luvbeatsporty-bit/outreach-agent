@@ -1,0 +1,6 @@
+interface:
+  display_name: "FJD Reply Monitor"
+  short_description: "Campaign-isolated human-reply-first monitoring and Feishu routing"
+  default_prompt: "Use $fjd-reply-monitor-feishu to run campaign-scoped Feishu/Lark reply monitoring. Load runtime rules 2026-08-04.7-human-reply-register, forward every confirmed human non-opt-out reply to the campaign sales chat, route only genuinely unresolved messages to Bruce's review chat, and flag mail only after successful sales-card evidence."
+policy:
+  allow_implicit_invocation: true

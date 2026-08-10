@@ -1,0 +1,4 @@
+interface:
+  display_name: "FJD Authorized Bulk Email"
+  short_description: "Send approved or time-limited pre-authorized batches safely."
+  default_prompt: "Prepare a batch email campaign, set up or validate authorization, and send only while the exact scope and safety checks pass."
