@@ -25,6 +25,13 @@ class Phase3WebTest(unittest.TestCase):
     def post(self, path: str, form: dict[str, str] | None = None, files=None):
         return self.web.handle("POST", path, form or {}, files or {})
 
+    def test_public_health_endpoint_is_non_sensitive_and_database_backed(self):
+        response = self.web.handle("GET", "/healthz")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers, {"Content-Type": "application/json; charset=utf-8"})
+        self.assertEqual(json.loads(response.body), {"ok": True})
+        self.assertNotIn(str(self.db.path), response.body)
+
     def test_navigation_registry_and_no_forced_enterprise_guess(self):
         for path in ("/", "/campaigns", "/campaigns/new", "/leads", "/replies", "/analytics", "/templates", "/settings", "/human-review"):
             response = self.web.handle("GET", path)

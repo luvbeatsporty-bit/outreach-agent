@@ -179,3 +179,33 @@ python3 scripts/build_distribution.py
 ```
 
 The output is `dist/outreach-agent.zip`. It excludes databases, `.env` files, caches, logs, uploaded data, and local Keychain contents. Clean extraction verifies unit tests, Fake E2E, and no-AI validation.
+
+## Render Web Service deployment
+
+This repository can run as a Render Web Service without changing campaign,
+research, email, geography, or production-send safety behavior. The committed
+`render.yaml` starts the existing standard-library WSGI application; it does
+not introduce Flask, FastAPI, Gunicorn, or a separate production send worker.
+
+- **Root Directory:** leave blank (the repository root).
+- **Build Command:** `python3 -m pip install --no-cache-dir ".[openai]"`
+- **Start Command:** `python3 -m app web --host 0.0.0.0 --port "$PORT" --no-browser`
+- **Health Check Path:** `/healthz`
+
+Render supplies `PORT`; the start command binds the Web App to `0.0.0.0` only
+in the hosted process. Local development is unchanged: `python3 -m app web`
+continues to use `127.0.0.1:8787` by default.
+
+The initial hosted instance creates an **empty** SQLite database in its
+instance filesystem. No local `data/outreach.db`, local credential store, or
+campaign/preflight data is deployed. Render's ordinary instance filesystem is
+ephemeral, so create and attach a persistent disk before storing work you need
+to retain; then set `DATABASE_PATH` to a path on that disk (for example,
+`/var/data/outreach.db`) in the Render dashboard. Do not commit that database.
+
+The committed Render defaults keep `AI_PROVIDER=none`, fake email and
+notifications, and `LIVE_SEND=false`. Optional cloud configuration belongs in
+Render Environment Variables, never in Git: `OPENAI_API_KEY`, model variables,
+and any supported test-only connector variables. The existing local tracking
+redirect server remains a separate localhost-only port and is intentionally not
+started by the Render Web Service.

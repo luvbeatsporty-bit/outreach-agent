@@ -1,4 +1,4 @@
-"""Dependency-free, localhost-only Web App for the existing outreach workflow.
+"""Dependency-free WSGI Web App for the existing outreach workflow.
 
 The UI deliberately stays thin: CampaignEngine, SQLite, tracking, reply gate and
 provider safety controls remain the source of truth.  No browser route can start
@@ -266,6 +266,12 @@ class LocalWebApp:
     # --- routing ---
     def _get(self, path: str, query: dict[str, str]) -> WebResponse:
         notice = self.notice(query)
+        if path == "/healthz":
+            # A minimal, non-sensitive readiness check for platform health probes.
+            # It validates that the app can read its SQLite connection without
+            # exposing database paths, configuration, or credentials publicly.
+            self.db.fetchone("SELECT 1")
+            return self.json_response({"ok": True})
         if path.startswith("/settings/websites/") and path.endswith("/delete"):
             website_id = path.split("/")[3]
             return self.page("Settings", notice + self.settings_page(delete_website_id=website_id))
@@ -920,7 +926,10 @@ async function addCampaignResource(kind) {{
 
 
 def serve_web(database_path: str, host: str = "127.0.0.1", port: int = 8787, *, open_browser: bool = True, with_tracking: bool = False, tracking_port: int = 8080) -> None:
-    if host not in {"127.0.0.1", "localhost", "::1"}: raise ValueError("The local Web App must bind to localhost only.")
+    # Keep the safe loopback default for local development, while explicitly
+    # allowing the wildcard bind Render requires for its reverse proxy.
+    if host not in {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}:
+        raise ValueError("The Web App host must be a loopback address or a wildcard bind address.")
     db = Database(database_path); app = LocalWebApp(db)
     if with_tracking: threading.Thread(target=serve_tracking, args=(database_path, "127.0.0.1", tracking_port), daemon=True).start()
     url = f"http://{host}:{port}"
