@@ -103,12 +103,14 @@ and a few lower-level examples; they are not the primary global database.
 ## Normal user workflow
 
 1. Select **Create Campaign** from the Dashboard — no Settings setup is required first.
-2. Complete the target, geography, research, and outreach steps. In Execution, select an existing reusable resource or add a Fake / Demo sender, **Your Website**, test notification channel, or No-Go list inline without leaving the wizard.
+2. Complete the target, geography, research, and outreach steps. In Execution, select a connected Sender Account and a verified Test Recipient. **Developer / Demo Email** is available only as a secondary offline tool; it is not the ordinary-user default.
 3. Upload/paste CSV/XLSX research or use manual/import mode with **AI Provider: None**. A customer’s **Official Website** is research data, not a Campaign input.
 4. Add or select **Your Website** once: a Website Name and Website URL for your own company or landing page. Country-specific URL mappings are legacy data only and are not shown or created in the normal UI.
 5. Select a template, generate drafts, and review the Preview. The system generates the campaign slug, safe UTM metadata, resolved destination URL, and one opaque tracking URL per contact. Links record attribution and redirect only to **Your Website**, never to a customer’s Official Website.
-6. Use **Send Test** only after typing `SEND TEST`; it can only target that Campaign’s declared test email.
-7. Use **Settings** later to manage, edit, disable, or review reusable resources. View matching test replies, analytics, and the Human Review queue.
+6. In **Settings → Test Recipients**, add an inbox you control, choose a connected real Sender Account, send the ownership verification email, and open the link. The one-time token expires after 30 minutes; the database stores only its SHA-256 hash.
+7. Use **Send Test** only after typing `SEND TEST`. Real Test Mode selects exactly one draft and sends only to that Campaign’s active, verified Test Recipient—not to a lead, contact, CSV field, or arbitrary address.
+8. In the real Test Recipient inbox, inspect the real email, click its tracking URL, reply in-thread, then select **Check matching Test Replies**. Only exact known Test-message threads from that verified inbox are read and classified.
+9. Use **Settings** later to manage, edit, disable, or review reusable resources. View TEST-only activity, matching test replies, analytics, and the Human Review queue.
 
 No OpenAI API key is needed for Fake, upload, manual research, templates, previews, test-only fake email, reply fixtures, or analytics.
 
@@ -132,12 +134,24 @@ The address suggestion is optional: known consumer domains receive a suggestion,
 
 Where a provider allows it, an operator can instead choose its secure SMTP/IMAP mail-client or app-password method for a restricted real integration test later.
 
+### Email mode model
+
+The app deliberately separates three modes:
+
+- **DEMO:** `Developer / Demo Email` is an offline, no-network simulation. It accepts only `.test` recipients and is intended for developer demos and automated tests. It is never shown as an ordinary-user default or reported as real delivery.
+- **TEST:** a connected non-Fake Sender Account sends one selected draft to one active, verified Test Recipient resource. Messages receive a `[TEST]` subject prefix and test-only headers. The default limits are `TEST_SEND_DAILY_LIMIT=10` real sends per sender per day and `TEST_RECIPIENT_LIMIT=5` active resources.
+- **PRODUCTION:** disabled. `LIVE_SEND=false` remains mandatory and no Test action is production authorization.
+
+A Test Recipient is not a Sender Account and has no SMTP/IMAP credential. It can be disabled; deletion is blocked after its historical test audit is referenced. Test delivery audits, inbound replies, DNC suppression, tracking clicks, and analytics are tagged and isolated from production records.
+
 ### Credential safety
 
 - The normal Web UX uses macOS Keychain / Local Secure Storage.
 - SQLite stores only an opaque credential reference, never a password, API key, OAuth token, or webhook URL.
 - Submitted secrets are not rendered, logged, or exported by the Web App.
 - `.env` is retained only as advanced/developer compatibility; it is not the normal-user setup path.
+
+For a remote verification link or a public tracking-link test, set `TRACKING_BASE_URL` to the app's public HTTPS base URL. The local default `http://127.0.0.1:8787` works only on the same computer.
 
 ## Current safety boundary
 
@@ -146,8 +160,9 @@ Where a provider allows it, an operator can instead choose its secure SMTP/IMAP 
 - Customer/lead production sending is hard blocked, including after a campaign is approved.
 - No bulk production campaign can be sent from the Web App.
 - No automatic real follow-up is enabled.
-- Real email adapters are restricted to connection checks, a test send to the exact `Campaign.test_email`, and matching test replies.
-- The recipient check occurs before a real SMTP connection is opened.
+- A real adapter can perform only ownership verification, test connection checks, a one-draft Test send to the exact configured verified Test Recipient, and matching test replies.
+- The sender/router rejects Fake-mode verification, unverified/disabled resources, recipient mismatches, any lead/contact destination, bulk Test sends, and all production sends before SMTP is opened.
+- Receive monitoring is account-scoped and read-only; send-only accounts fail safely when reply monitoring is requested.
 - The router identifies itself as real to `CampaignEngine`, so `start()` fails closed even if a real account is configured.
 - The supplied `fjd-authorized-bulk-email` authorization skill remains a future boundary and is not invoked by Phase 3 for customer delivery.
 - The existing reply gate remains the underlying reply rule engine; the UI does not create a second rule set.
@@ -158,7 +173,7 @@ The UI can save Fake/Demo channels and securely record a user-owned Feishu **tes
 
 ## Verification
 
-All automated tests use Fake providers and fixtures. They do not open SMTP, IMAP, Feishu, OpenAI, or production network connections.
+All automated tests are hermetic: they use Fake providers, in-memory credentials, and mocked mail transports. They do not open SMTP, IMAP, Feishu, OpenAI, or production network connections. The real-test-mode suite verifies recipient hashing/expiry, exact-recipient enforcement, daily limits, test-reply isolation, and the production lock.
 
 ```bash
 python3 -m unittest discover -s tests -v

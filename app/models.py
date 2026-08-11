@@ -45,6 +45,12 @@ class CampaignConfig:
     destination_website_id: str | None = None
     tracking_enabled: bool = True
     sender_account_id: str | None = None
+    # TEST uses a verified Test Recipient resource. DEMO is restricted to the
+    # Fake / Demo provider and never performs a network send.
+    email_test_mode: str = "TEST"
+    test_recipient_id: str | None = None
+    # Legacy compatibility only. Existing values are treated as UNVERIFIED
+    # until the owner creates and verifies a Test Recipient resource.
     test_email: str = ""
     test_notification_channel_id: str | None = None
     production_routing: dict[str, str] = field(default_factory=dict)

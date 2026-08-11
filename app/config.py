@@ -61,3 +61,19 @@ class ProviderSettings:
     def validate(self) -> None:
         if self.provider_mode not in {"fake", "openai", "none"}:
             raise ValueError("AI_PROVIDER (or legacy PROVIDER_MODE) must be fake, none, or openai")
+
+
+def test_send_daily_limit() -> int:
+    """Configured real Test Mode safety limit (Fake / Demo is excluded)."""
+    try:
+        return max(1, int(os.getenv("TEST_SEND_DAILY_LIMIT", "10")))
+    except ValueError:
+        return 10
+
+
+def test_recipient_limit() -> int:
+    """Maximum active Test Recipient resources per local workspace."""
+    try:
+        return max(1, int(os.getenv("TEST_RECIPIENT_LIMIT", "5")))
+    except ValueError:
+        return 5

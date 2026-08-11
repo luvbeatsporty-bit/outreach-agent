@@ -6,6 +6,9 @@ services:
     startCommand: python3 -m app web --host 0.0.0.0 --port "$PORT" --no-browser
     healthCheckPath: /healthz
     envVars:
+      # Match the Python version used for the verified deployment build.
+      - key: PYTHON_VERSION
+        value: "3.14.3"
       - key: AI_PROVIDER
         value: none
       - key: LIVE_SEND

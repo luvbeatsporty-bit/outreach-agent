@@ -41,25 +41,25 @@ class Phase3WebTest(unittest.TestCase):
         self.assertEqual(registry.suggest("person@gmail.com")["suggested_provider"], "gmail")
         self.assertIsNone(registry.suggest("sales@company.example")["suggested_provider"])
         settings = self.web.handle("GET", "/settings").body
-        self.assertNotIn("OWNER_SETUP_REQUIRED", settings)
-        self.assertIn("Fake / Demo Email", settings)
-        self.assertIn("OAuth setup not available yet", settings)
+        self.assertIn("OWNER_SETUP_REQUIRED", settings)
+        self.assertIn("Developer / Demo Email", settings)
+        self.assertIn("Google connection is not ready yet.", settings)
+        self.assertIn("Test Recipients", settings)
 
     def test_email_settings_show_simplified_default_and_dynamic_provider_rules(self):
         settings = self.web.handle("GET", "/settings").body
-        # Fake / Demo is the default mode. Sensitive and server fields are hidden
-        # until JavaScript changes the selected provider.
+        # Gmail is the ordinary-user default; sensitive and server fields stay
+        # hidden until the user selects a compatible connection method.
         self.assertIn('id="settings_email_app_password" data-email-app-password hidden', settings)
         self.assertIn('id="settings_email_advanced" data-email-advanced hidden', settings)
         self.assertIn('id="settings_email_mail_password" data-email-field="mail_password" name="mail_password" type="password"', settings)
-        self.assertIn('Demo Email Address', settings)
-        self.assertIn('Save Demo Account', settings)
-        self.assertNotIn("OWNER_SETUP_REQUIRED", settings)
-        # Gmail and Microsoft are informative unavailable states, not a global
-        # owner-facing configuration error. Other SMTP/IMAP alone requires hosts.
-        self.assertIn("Google one-click sign-in is not available yet.", settings)
-        self.assertIn("Microsoft one-click sign-in is not available yet.", settings)
-        self.assertIn("OAuth setup not available yet", settings)
+        self.assertIn('Developer / Demo Email', settings)
+        self.assertIn('Save Developer / Demo Account', settings)
+        self.assertIn("OWNER_SETUP_REQUIRED", settings)
+        self.assertIn("Google connection is not ready yet.", settings)
+        self.assertIn("Microsoft connection is not ready yet.", settings)
+        self.assertIn("The product owner needs to configure the Google OAuth application.", settings)
+        self.assertIn("The product owner needs to configure the Microsoft OAuth application.", settings)
         self.assertIn("const oauth = value === 'gmail' || value === 'microsoft';", settings)
         self.assertIn("advanced.open = generic;", settings)
         self.assertIn("generic && ['smtp_host','smtp_port','imap_host','imap_port']", settings)
@@ -125,7 +125,8 @@ class Phase3WebTest(unittest.TestCase):
         campaign = self.web.handle("GET", "/campaigns/new").body
         self.assertIn('id="inline_email_connector" data-email-connector', campaign)
         self.assertIn('id="inline_email_app_password" data-email-app-password hidden', campaign)
-        self.assertIn("Save Demo Account", campaign)
+        self.assertIn("Save Developer / Demo Account", campaign)
+        self.assertIn("Verified Test Recipient", campaign)
         self.assertIn("inline_email_smtp_host", campaign)
         self.assertIn("const oauth = value === 'gmail' || value === 'microsoft';", campaign)
 

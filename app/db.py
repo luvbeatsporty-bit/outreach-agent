@@ -15,6 +15,25 @@ CREATE TABLE IF NOT EXISTS email_accounts (
  id TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL, email_address TEXT NOT NULL UNIQUE,
  credential_reference TEXT, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS test_recipients (
+ id TEXT PRIMARY KEY, display_name TEXT NOT NULL, email_address TEXT NOT NULL UNIQUE,
+ verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED', verification_token_hash TEXT,
+ verification_expires_at TEXT, verification_sent_at TEXT, verification_attempts INTEGER NOT NULL DEFAULT 0,
+ verified_at TEXT, active INTEGER NOT NULL DEFAULT 1, disabled_at TEXT,
+ created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS test_send_audits (
+ id TEXT PRIMARY KEY, campaign_id TEXT NOT NULL, sender_account_id TEXT NOT NULL,
+ test_recipient_id TEXT NOT NULL, test_message_id TEXT NOT NULL, provider_message_id TEXT,
+ tracking_token_id TEXT, reply_thread_id TEXT, mode TEXT NOT NULL DEFAULT 'TEST', status TEXT NOT NULL,
+ sent_at TEXT NOT NULL, recipient_snapshot TEXT NOT NULL,
+ FOREIGN KEY(campaign_id) REFERENCES campaigns(id), FOREIGN KEY(sender_account_id) REFERENCES email_accounts(id),
+ FOREIGN KEY(test_recipient_id) REFERENCES test_recipients(id)
+);
+CREATE TABLE IF NOT EXISTS test_suppressions (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT NOT NULL, test_recipient_id TEXT,
+ email_address TEXT NOT NULL, reason TEXT, created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS templates (
  id TEXT PRIMARY KEY, name TEXT NOT NULL, mode TEXT NOT NULL, body TEXT, active INTEGER NOT NULL DEFAULT 1,
  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -157,6 +176,8 @@ CREATE INDEX IF NOT EXISTS idx_inbound_campaign ON inbound_messages(campaign_id,
 CREATE INDEX IF NOT EXISTS idx_audit_campaign ON audit_logs(campaign_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_tracking_events_campaign ON tracking_click_events(campaign_id, event_type, clicked_at);
 CREATE INDEX IF NOT EXISTS idx_tracking_events_token ON tracking_click_events(tracking_token_id, clicked_at);
+CREATE INDEX IF NOT EXISTS idx_test_send_audits_sender_day ON test_send_audits(sender_account_id, sent_at);
+CREATE INDEX IF NOT EXISTS idx_test_send_audits_campaign ON test_send_audits(campaign_id, sent_at);
 """
 
 
@@ -223,6 +244,12 @@ class Database:
         self._ensure_column("email_accounts", "capabilities_json", "TEXT")
         self._ensure_column("email_accounts", "connection_config_json", "TEXT")
         self._ensure_column("email_accounts", "connection_status_json", "TEXT")
+        # Real Email Test Mode data stays separate from production outbound and
+        # suppression records. These migrations retain legacy local databases.
+        self._ensure_column("outbound_messages", "delivery_mode", "TEXT NOT NULL DEFAULT 'PRODUCTION'")
+        self._ensure_column("outbound_messages", "test_recipient_id", "TEXT")
+        self._ensure_column("inbound_messages", "delivery_mode", "TEXT NOT NULL DEFAULT 'PRODUCTION'")
+        self._ensure_column("inbound_messages", "test_recipient_id", "TEXT")
         self.conn.commit()
 
     def _ensure_column(self, table: str, column: str, definition: str) -> None:

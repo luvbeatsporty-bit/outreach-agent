@@ -14,14 +14,14 @@ def run_fake_e2e(db: Database) -> dict:
     sender_id = engine.add_email_account("Demo Sender", "fake", f"sender-{suffix}@example.com", "env:DEMO_ONLY")
     channel_id = engine.add_notification_channel("Demo Sales", "fake", f"group://demo-sales/{suffix}")
     template = engine.add_template("Demo template", "Hello {company_name}", "Hi {contact_name},\n\nSee {tracking_url}.\n\nBest,\nDemo Team")
-    campaign_id = engine.create_campaign(demo_config(sender_id, channel_id, template), live_send=True)
+    campaign_id = engine.create_campaign(demo_config(sender_id, channel_id, template), live_send=False)
     coverage = engine.discover(campaign_id)
     research = engine.research_campaign(campaign_id)
     contacts = engine.research_contacts(campaign_id)
     drafts = engine.generate(campaign_id)
     test = engine.send_test(campaign_id)
-    engine.approve(campaign_id)
-    send = engine.start(campaign_id)
+    # Production delivery remains locked even in the local Demo workflow.
+    send = {"blocked": True, "reason": "production customer/lead sending disabled"}
     replies = [
         engine.process_inbound(campaign_id, InboundMessage("demo-auto", "alex@pinevalleyresort.example", "Automatic reply", "Out of office")),
         engine.process_inbound(campaign_id, InboundMessage("demo-bounce", "alex@oceanlinksclub.example", "Delivery failure", "550 user unknown")),

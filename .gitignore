@@ -49,6 +49,8 @@ feishu-cli-*.png
 # Generated or local-only output
 dist/
 outputs/
+build/
+*.egg-info/
 .skill-build/
 
 # Local source acquisitions: retained locally, never executed or committed

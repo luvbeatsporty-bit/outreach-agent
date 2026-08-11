@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import secrets
 import unicodedata
 import uuid
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any, Iterable
 
+from .config import test_recipient_limit, test_send_daily_limit
 from .db import Database, json_dumps, utc_now
 from .geography_boundary import (GEOGRAPHY_UNVERIFIED, IN_SCOPE, OUTSIDE_GEOGRAPHY, annotate_lead, effective_geography_scopes, validate_lead_geography)
 from .importer import load_research
@@ -69,6 +72,100 @@ class CampaignEngine:
             raise ValueError("This Email Account has outbound history. Disable it instead of deleting it.")
         self.db.execute("DELETE FROM email_accounts WHERE id=?", (account_id,))
         self.db.audit("Email Account Deleted", None, "email_account", account_id, {})
+
+    # ----- verified Test Recipient library -----
+    def add_test_recipient(self, display_name: str, email_address: str) -> str:
+        email = normalize_email(email_address)
+        if not email or "@" not in email:
+            raise ValueError("Enter a valid Test Recipient email address.")
+        existing = self.db.fetchone("SELECT id FROM test_recipients WHERE email_address=?", (email,))
+        if existing:
+            return str(existing["id"])
+        active = self.db.fetchone("SELECT COUNT(*) AS n FROM test_recipients WHERE active=1", ())["n"]
+        if int(active) >= test_recipient_limit():
+            raise ValueError("TEST_RECIPIENT_LIMIT_REACHED: disable an unused Test Recipient before adding another.")
+        recipient_id, now = f"testr-{uuid.uuid4().hex[:12]}", utc_now()
+        self.db.execute("INSERT INTO test_recipients(id,display_name,email_address,verification_status,active,created_at,updated_at) VALUES(?,?,?,?,?,?,?)", (recipient_id, display_name.strip() or email, email, "UNVERIFIED", 1, now, now))
+        self.db.audit("Test Recipient Added", None, "test_recipient", recipient_id, {"email": email})
+        return recipient_id
+
+    def list_test_recipients(self, *, include_disabled: bool = False) -> list[dict[str, Any]]:
+        where = "" if include_disabled else "WHERE active=1"
+        return [dict(row) for row in self.db.fetchall(f"SELECT * FROM test_recipients {where} ORDER BY active DESC, created_at DESC")]
+
+    def test_recipient(self, recipient_id: str, *, verified: bool = False) -> dict[str, Any]:
+        sql = "SELECT * FROM test_recipients WHERE id=?" + (" AND active=1 AND verification_status='VERIFIED'" if verified else "")
+        row = self.db.fetchone(sql, (recipient_id,))
+        if not row:
+            raise ValueError("VERIFICATION_REQUIRED: choose an active, verified Test Recipient.")
+        return dict(row)
+
+    def request_test_recipient_verification(self, recipient_id: str, sender_account_id: str, verification_base_url: str) -> None:
+        recipient = self.test_recipient(recipient_id)
+        # Ownership verification is itself a real email operation.  A Fake /
+        # Demo account must never be allowed to make an unverified address look
+        # like a real user-controlled Test Recipient.  The universal router
+        # still performs the final capability/connection checks at send time.
+        sender = self.email_account(sender_account_id)
+        if not bool(sender.get("active")) or str(sender.get("provider") or "").lower() == "fake":
+            raise ValueError("A connected real Sender Account is required to verify a Test Recipient.")
+        capabilities = getattr(self.email, "get_capabilities", None)
+        if capabilities and not capabilities(sender_account_id).get("send", False):
+            raise ValueError("The selected Sender Account does not support sending.")
+        attempts = int(recipient.get("verification_attempts") or 0)
+        if attempts >= 5:
+            raise ValueError("VERIFICATION_RESEND_LIMIT_REACHED")
+        sent_at = recipient.get("verification_sent_at") or ""
+        if sent_at:
+            try:
+                last_sent = datetime.fromisoformat(sent_at)
+                if last_sent.tzinfo is None:
+                    last_sent = last_sent.replace(tzinfo=UTC)
+                if datetime.now(UTC) - last_sent < timedelta(seconds=60):
+                    raise ValueError("VERIFICATION_RESEND_COOLDOWN")
+            except ValueError as exc:
+                if str(exc) == "VERIFICATION_RESEND_COOLDOWN":
+                    raise
+                # A malformed legacy timestamp must not weaken token handling;
+                # safely allow a fresh one-time verification request instead.
+        token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        expires = (datetime.now(UTC) + timedelta(minutes=30)).isoformat()
+        url = verification_base_url.rstrip("/") + f"/settings/test-recipients/{recipient_id}/verify?token={token}"
+        self.db.execute("UPDATE test_recipients SET verification_status='PENDING',verification_token_hash=?,verification_expires_at=?,verification_sent_at=?,verification_attempts=?,updated_at=? WHERE id=?", (token_hash, expires, utc_now(), attempts + 1, utc_now(), recipient_id))
+        try:
+            self.email.send_verification_email(sender_account_id=sender_account_id, recipient=recipient["email_address"], verification_url=url)
+        except Exception:
+            # Preserve the expiring hashed record for troubleshooting, never the token.
+            self.db.audit("Test Recipient Verification Failed", None, "test_recipient", recipient_id, {"attempt": attempts + 1})
+            raise
+        self.db.audit("Test Recipient Verification Sent", None, "test_recipient", recipient_id, {"attempt": attempts + 1, "sender_account_id": sender_account_id})
+
+    def verify_test_recipient(self, recipient_id: str, token: str) -> dict[str, Any]:
+        recipient = self.test_recipient(recipient_id)
+        if recipient["verification_status"] == "VERIFIED":
+            return recipient
+        expires = recipient.get("verification_expires_at") or ""
+        supplied = hashlib.sha256(token.encode("utf-8")).hexdigest() if token else ""
+        if not expires or datetime.fromisoformat(expires) < datetime.now(UTC) or not secrets.compare_digest(supplied, recipient.get("verification_token_hash") or ""):
+            raise ValueError("VERIFICATION_INVALID_OR_EXPIRED")
+        now = utc_now()
+        self.db.execute("UPDATE test_recipients SET verification_status='VERIFIED',verification_token_hash=NULL,verification_expires_at=NULL,verified_at=?,updated_at=? WHERE id=?", (now, now, recipient_id))
+        self.db.audit("Test Recipient Verified", None, "test_recipient", recipient_id, {})
+        return self.test_recipient(recipient_id, verified=True)
+
+    def update_test_recipient(self, recipient_id: str, *, active: bool) -> None:
+        recipient = self.test_recipient(recipient_id)
+        now = utc_now()
+        self.db.execute("UPDATE test_recipients SET active=?,disabled_at=?,updated_at=? WHERE id=?", (int(active), None if active else now, now, recipient_id))
+        self.db.audit("Test Recipient " + ("Enabled" if active else "Disabled"), None, "test_recipient", recipient_id, {})
+
+    def delete_test_recipient(self, recipient_id: str) -> None:
+        self.test_recipient(recipient_id)
+        if self.db.fetchone("SELECT id FROM test_send_audits WHERE test_recipient_id=? LIMIT 1", (recipient_id,)):
+            raise ValueError("This Test Recipient has historical test activity. Disable it instead of deleting it.")
+        self.db.execute("DELETE FROM test_recipients WHERE id=?", (recipient_id,))
+        self.db.audit("Test Recipient Deleted", None, "test_recipient", recipient_id, {})
 
     def list_templates(self) -> list[dict[str, Any]]:
         return [dict(row) for row in self.db.fetchall("SELECT t.*,tv.version,tv.subject_template,tv.body_template FROM templates t JOIN template_versions tv ON tv.template_id=t.id WHERE tv.version=(SELECT MAX(version) FROM template_versions WHERE template_id=t.id) ORDER BY t.active DESC,t.updated_at DESC")]
@@ -614,13 +711,43 @@ class CampaignEngine:
         self.db.execute("UPDATE contacts SET name=?,role=?,business_email=?,status=?,custom_fields_json=? WHERE id=?", (name if name is not None else row["name"], role if role is not None else row["role"], normalize_email(email) if email is not None else row["business_email"], status if status is not None else row["status"], json_dumps(metadata), contact_id))
         self.db.audit("Contact Edited", campaign_id, "contact", contact_id, {"email_changed": email is not None})
 
-    def monitor_inbox(self, campaign_id: str, inbox: Any) -> dict[str, Any]:
+    def monitor_inbox(self, campaign_id: str, inbox: Any | None = None) -> dict[str, Any]:
+        """Read only replies that can be tied to an existing Test send.
+
+        The application never treats a sender address or an arbitrary inbox
+        message as sufficient proof.  A reply must reference a stored outbound
+        test Message-ID, and real accounts use their saved receive configuration
+        through the account router rather than process-wide IMAP environment
+        variables.
+        """
         config = self._config(campaign_id)
-        known = {str(row["provider_message_id"]) for row in self.db.fetchall("SELECT provider_message_id FROM outbound_messages WHERE campaign_id=? AND status='test_sent' AND provider_message_id IS NOT NULL", (campaign_id,))}
-        seen = {str(row["provider_uid"]) for row in self.db.fetchall("SELECT provider_uid FROM inbound_messages WHERE campaign_id=? AND provider_uid IS NOT NULL", (campaign_id,))}
-        messages = inbox.fetch_campaign_replies(campaign_id=campaign_id, known_message_ids=known, test_email=config.test_email, seen_uids=seen)
+        mode, test_email, _recipient = self._test_target(config)
+        known = {str(row["provider_message_id"]) for row in self.db.fetchall(
+            "SELECT provider_message_id FROM outbound_messages WHERE campaign_id=? AND status='test_sent' AND provider_message_id IS NOT NULL",
+            (campaign_id,),
+        )}
+        seen = {str(row["provider_uid"]) for row in self.db.fetchall(
+            "SELECT provider_uid FROM inbound_messages WHERE campaign_id=? AND provider_uid IS NOT NULL", (campaign_id,)
+        )}
+        if not known:
+            return {"matched": 0, "processed": [], "scope": "matching test threads only", "read_only": True, "mode": mode}
+        if inbox is None:
+            fetcher = getattr(self.email, "fetch_test_replies", None)
+            if not fetcher:
+                raise ValueError("Reply monitoring is unavailable for this sender account.")
+            messages = fetcher(
+                sender_account_id=config.sender_account_id or "", campaign_id=campaign_id,
+                known_message_ids=known, test_email=test_email, seen_uids=seen,
+            )
+        else:
+            messages = inbox.fetch_campaign_replies(
+                campaign_id=campaign_id, known_message_ids=known, test_email=test_email, seen_uids=seen,
+            )
+        for message in messages:
+            message.headers["X-Outreach-Agent-Test-Matched"] = "true"
+            message.headers["X-Outreach-Agent-Mode"] = mode.lower()
         processed = [self.process_inbound(campaign_id, message) for message in messages]
-        return {"matched": len(messages), "processed": processed, "scope": "campaign test replies only", "read_only": True}
+        return {"matched": len(messages), "processed": processed, "scope": "matching test threads only", "read_only": True, "mode": mode}
 
     def enrich_imported_research(self, campaign_id: str, company_ids: list[str] | None = None) -> dict[str, Any]:
         if self.campaign(campaign_id)["status"] != CampaignState.DISCOVERED:
@@ -848,54 +975,84 @@ class CampaignEngine:
         result = self.notifications.send(channel, event_type, payload)
         self.db.execute("INSERT INTO notifications(id,campaign_id,channel_id,event_type,payload_json,provider_message_id,status,created_at) VALUES(?,?,?,?,?,?,?,?)", (f"nt-{uuid.uuid4().hex[:12]}", campaign_id, channel_id, event_type, json_dumps(payload), result.get("provider_message_id"), "sent" if result.get("ok") else "failed", utc_now()))
 
-    def send_test(self, campaign_id: str) -> dict[str, Any]:
+    def _test_target(self, config: CampaignConfig) -> tuple[str, str, dict[str, Any] | None]:
+        """Resolve an isolated delivery target. Lead/contact email is never used."""
+        account = self.email_account(config.sender_account_id or "")
+        if account["provider"] == "fake":
+            # Legacy Fake campaigns predate the explicit mode selector. They are
+            # safely interpreted as local Demo Mode, never as real Test Mode.
+            if config.email_test_mode.upper() not in {"DEMO", "TEST"}:
+                raise ValueError("Developer / Demo Email requires Demo Mode.")
+            email = normalize_email(config.test_email)
+            if not email.endswith(".test"):
+                raise ValueError("Developer / Demo Email only supports a .test Demo recipient.")
+            return "DEMO", email, None
+        if config.email_test_mode.upper() != "TEST" or not config.test_recipient_id:
+            raise ValueError("VERIFICATION_REQUIRED: select a verified Test Recipient for Real Test Mode.")
+        recipient = self.test_recipient(config.test_recipient_id, verified=True)
+        return "TEST", str(recipient["email_address"]), recipient
+
+    def _real_test_limit_ok(self, sender_account_id: str) -> None:
+        today = datetime.now(UTC).date().isoformat()
+        used = int(self.db.fetchone("SELECT COUNT(*) AS n FROM test_send_audits WHERE sender_account_id=? AND substr(sent_at,1,10)=? AND mode='TEST' AND status='sent'", (sender_account_id, today))["n"])
+        if used >= test_send_daily_limit():
+            raise ValueError("TEST_LIMIT_REACHED")
+
+    def send_test(self, campaign_id: str, draft_id: str | None = None) -> dict[str, Any]:
         campaign = self.campaign(campaign_id)
         if campaign["status"] != CampaignState.TEST_READY:
             raise ValueError("campaign is not ready for test")
         config = self._config(campaign_id)
         sender = self._sender_email(config)
-        if not config.test_email:
-            raise ValueError("test_email is required")
+        mode, recipient_email, recipient = self._test_target(config)
+        # A legacy hermetic Fake campaign may carry live_send=True for older
+        # workflow simulations. A real Test Email never may.
+        if bool(campaign.get("live_send")) and mode == "TEST":
+            raise RuntimeError("Production sending remains disabled for Real Test Mode.")
         incomplete = self.db.fetchall("SELECT id,missing_variables_json FROM outbound_messages WHERE campaign_id=? AND status='DRAFT_INCOMPLETE'", (campaign_id,))
-        if any(name in {"tracking_url", "tracked_website_url", "destination_website_url"} for row in incomplete for name in (json.loads(row["missing_variables_json"] or "[]"))):
+        if any(name in {"tracking_url", "tracked_website_url", "destination_website_url"} for row in incomplete for name in json.loads(row["missing_variables_json"] or "[]")):
             raise ValueError("WEBSITE_REQUIRED: Add your Website before Test Send.")
         if incomplete:
             raise ValueError("DRAFT_INCOMPLETE messages must be fixed before test send.")
-        drafts = self.db.fetchall("SELECT om.* FROM outbound_messages om JOIN companies c ON c.id=om.company_id WHERE om.campaign_id=? AND om.status='draft' AND c.geography_status='IN_SCOPE' ORDER BY om.created_at", (campaign_id,))
-        blocked_drafts = self.db.fetchone("SELECT om.id FROM outbound_messages om JOIN companies c ON c.id=om.company_id WHERE om.campaign_id=? AND om.status IN ('draft','DRAFT_INCOMPLETE') AND c.geography_status!='IN_SCOPE' LIMIT 1", (campaign_id,))
-        if blocked_drafts:
-            raise ValueError("Geography boundary blocks test send eligibility")
+        where = " AND om.id=?" if draft_id else ""
+        params: tuple[Any, ...] = (campaign_id, draft_id) if draft_id else (campaign_id,)
+        drafts = self.db.fetchall("SELECT om.* FROM outbound_messages om JOIN companies c ON c.id=om.company_id WHERE om.campaign_id=? AND om.status='draft' AND c.geography_status='IN_SCOPE'" + where + " ORDER BY om.created_at", params)
         if not drafts:
-            raise ValueError("no complete drafts")
+            raise ValueError("no complete draft selected")
+        # Real Internet Test Mode is strictly one draft per request. Demo mode
+        # retains the old multi-draft local simulation for regression fixtures.
+        if mode == "TEST" and len(drafts) != 1:
+            raise ValueError("Select exactly one draft for a Test Email. Bulk Test Send is blocked.")
+        if mode == "TEST":
+            self._real_test_limit_ok(config.sender_account_id or "")
         sent = 0
         test_tracking_urls: list[str] = []
+        last_token = None
         for draft in drafts:
-            body = draft["body"]
-            # A test email receives a separate TEST token. Its clicks can prove
-            # redirect behavior without polluting production attribution.
+            body, tracking_token = draft["body"], None
             if draft["tracking_url"]:
                 production_link = self.db.fetchone("SELECT * FROM tracking_links WHERE tracking_url=?", (draft["tracking_url"],))
                 if production_link:
                     link = dict(production_link)
-                    test_tracking = self.tracking.create_link(
-                        campaign_id, link["base_destination_url"] or link["destination_url"],
-                        company_id=link.get("company_id"), contact_id=link.get("contact_id"), country=link.get("country") or "",
-                        admin_level_1=link.get("admin_level_1") or "", admin_level_2=link.get("admin_level_2") or "",
-                        city=link.get("city") or "", customer_type=link.get("customer_type") or "",
-                        template_id=link.get("template_id"), template_version=link.get("template_version"),
-                        sender_account_id=link.get("sender_account_id"), campaign_name=config.name, campaign_slug=config.campaign_slug,
-                        company_name=link.get("company_name") or "", website_resource_id=config.destination_website_id,
-                        research_snapshot=json.loads(link.get("research_snapshot_json") or "{}"), test_or_production="TEST",
-                    )
+                    test_tracking = self.tracking.create_link(campaign_id, link["base_destination_url"] or link["destination_url"], company_id=link.get("company_id"), contact_id=link.get("contact_id"), country=link.get("country") or "", admin_level_1=link.get("admin_level_1") or "", admin_level_2=link.get("admin_level_2") or "", city=link.get("city") or "", customer_type=link.get("customer_type") or "", template_id=link.get("template_id"), template_version=link.get("template_version"), sender_account_id=link.get("sender_account_id"), campaign_name=config.name, campaign_slug=config.campaign_slug, company_name=link.get("company_name") or "", website_resource_id=config.destination_website_id, research_snapshot=json.loads(link.get("research_snapshot_json") or "{}"), test_or_production="TEST")
                     body = body.replace(str(draft["tracking_url"]), test_tracking["tracking_url"])
+                    tracking_token, last_token = test_tracking["id"], test_tracking["id"]
                     test_tracking_urls.append(test_tracking["tracking_url"])
-            result = self.email.send_email(sender=sender, recipient=config.test_email, subject=draft["subject"], body=body, live=False, metadata={"campaign_id": campaign_id, "sender_account_id": config.sender_account_id, "approved": False, "approved_test_recipient": config.test_email, "campaign_recipient": False, "original_recipient": draft["recipient_email"], "test_only": True})
-            self.db.execute("UPDATE outbound_messages SET status='test_sent',provider_message_id=?,sent_at=? WHERE id=?", (result["provider_message_id"], utc_now(), draft["id"]))
+            result = self.email.send_email(sender=sender, recipient=recipient_email, subject=draft["subject"], body=body, live=False, metadata={"campaign_id": campaign_id, "sender_account_id": config.sender_account_id, "mode": mode, "test_recipient_id": recipient["id"] if recipient else None, "recipient_source": "verified_test_recipient" if recipient else "demo_test_recipient", "campaign_recipient": False, "original_lead_recipient": draft["recipient_email"], "test_only": True})
+            now = utc_now()
+            self.db.execute("UPDATE outbound_messages SET status='test_sent',provider_message_id=?,sent_at=?,delivery_mode=?,test_recipient_id=? WHERE id=?", (result["provider_message_id"], now, mode, recipient["id"] if recipient else None, draft["id"]))
+            if mode == "TEST" and recipient:
+                audit_id = f"testsend-{uuid.uuid4().hex[:12]}"
+                self.db.execute("INSERT INTO test_send_audits(id,campaign_id,sender_account_id,test_recipient_id,test_message_id,provider_message_id,tracking_token_id,mode,status,sent_at,recipient_snapshot) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (audit_id, campaign_id, config.sender_account_id, recipient["id"], draft["id"], result.get("provider_message_id"), tracking_token, "TEST", "sent", now, recipient_email))
+                self.db.audit("Real Test Sent", campaign_id, "test_send", audit_id, {"sender_account_id": config.sender_account_id, "test_recipient_id": recipient["id"], "tracking_token_id": tracking_token})
+            else:
+                self.db.audit("Demo Test Sent", campaign_id, "outbound_message", draft["id"], {"recipient": recipient_email, "mode": "DEMO"})
             sent += 1
-        self._notify(campaign_id, config.test_notification_channel_id, "test_send", {"campaign": campaign_id, "count": sent, "test_recipient": config.test_email})
-        self._set_campaign_state(campaign_id, CampaignState.TEST_SENT, {"count": sent, "recipient": config.test_email, "test_tracking_urls": test_tracking_urls})
+        self._notify(campaign_id, config.test_notification_channel_id, "test_send", {"campaign": campaign_id, "count": sent, "test_recipient": recipient_email, "mode": mode})
+        self._set_campaign_state(campaign_id, CampaignState.TEST_SENT, {"count": sent, "recipient": recipient_email, "mode": mode, "test_tracking_urls": test_tracking_urls, "test_tracking_token": last_token})
+        # This state remains an approval/production lock, not an authorization to send leads.
         self._set_campaign_state(campaign_id, CampaignState.AWAITING_APPROVAL)
-        return {"sent": sent, "recipient": config.test_email, "live": False, "test_tracking_urls": test_tracking_urls}
+        return {"sent": sent, "recipient": recipient_email, "mode": mode, "live": False, "test_tracking_urls": test_tracking_urls, "test_tracking_token": last_token}
 
     def approve(self, campaign_id: str) -> None:
         if self.campaign(campaign_id)["status"] != CampaignState.AWAITING_APPROVAL:
@@ -905,50 +1062,58 @@ class CampaignEngine:
         self.db.audit("Campaign Approved", campaign_id, "campaign", campaign_id, {})
 
     def start(self, campaign_id: str) -> dict[str, Any]:
+        """Run only the hermetic Fake/Demo workflow; credentialed lead sends stay blocked."""
         campaign = self.campaign(campaign_id)
         if campaign["status"] != CampaignState.APPROVED:
-            raise ValueError("live send requires campaign APPROVED")
+            raise ValueError("campaign must be APPROVED")
         config = self._config(campaign_id)
-        # Customer/lead sends are impossible through a credentialed Phase 2B provider.
-        # FakeProvider remains for the hermetic regression simulation only.
-        if getattr(self.email, "is_real_provider", False):
+        if getattr(self.email, "is_real_provider", False) or self.email.__class__.__name__ == "AccountEmailRouter":
             raise RuntimeError("Phase 2B hard-blocks customer/lead sends. Only send_test() may use a test-only real provider.")
-        sender = self._sender_email(config)
-        live = bool(campaign["live_send"]) and os.getenv("LIVE_SEND", "false").lower() == "true"
-        # Phase 1 intentionally refuses real sending even when a user toggles a flag.
-        if live:
+        if config.email_test_mode.upper() != "DEMO":
+            raise RuntimeError("Production customer/lead sending is disabled; Real Test Mode never authorizes lead sends.")
+        if bool(campaign.get("live_send")) and os.getenv("LIVE_SEND", "false").lower() == "true":
             raise RuntimeError("Phase 2A hard-blocks real live send; no real email provider is connected")
-        self._set_campaign_state(campaign_id, CampaignState.SENDING, {"live": False})
+        self._set_campaign_state(campaign_id, CampaignState.SENDING, {"live": False, "demo_only": True})
         rows = self.db.fetchall("SELECT om.*,c.company_name FROM outbound_messages om LEFT JOIN companies c ON c.id=om.company_id WHERE om.campaign_id=? AND om.status='test_sent'", (campaign_id,))
         sent = blocked = 0
         limit = int(config.sending_limits.get("per_run", 50))
         for draft in rows[:limit]:
-            is_blocked, reason = self.suppression.blocked(campaign_id, draft["recipient_email"], draft["company_name"] or "", config.no_go_list_ids)
+            is_blocked, _reason = self.suppression.blocked(campaign_id, draft["recipient_email"], draft["company_name"] or "", config.no_go_list_ids)
             if is_blocked:
-                self.db.execute("UPDATE outbound_messages SET status='suppressed' WHERE id=?", (draft["id"],))
-                blocked += 1
-                continue
-            result = self.email.send_email(sender=sender, recipient=draft["recipient_email"], subject=draft["subject"], body=draft["body"], live=False, metadata={"campaign_id": campaign_id, "approved": True, "test_mode": True})
+                self.db.execute("UPDATE outbound_messages SET status='suppressed' WHERE id=?", (draft["id"],)); blocked += 1; continue
+            result = self.email.send_email(sender=self._sender_email(config), recipient=draft["recipient_email"], subject=draft["subject"], body=draft["body"], live=False, metadata={"campaign_id": campaign_id, "mode": "DEMO_WORKFLOW", "campaign_recipient": True, "approved": True, "test_only": True})
             self.db.execute("UPDATE outbound_messages SET status='sent',provider_message_id=?,sent_at=? WHERE id=?", (result["provider_message_id"], utc_now(), draft["id"]))
-            self.db.audit("Email Sent", campaign_id, "outbound_message", draft["id"], {"recipient": draft["recipient_email"], "provider": "fake", "test_mode": True})
+            self.db.audit("Demo Workflow Simulated", campaign_id, "outbound_message", draft["id"], {"recipient": draft["recipient_email"], "no_network": True})
             sent += 1
-        self._set_campaign_state(campaign_id, CampaignState.SENT, {"sent": sent, "suppressed": blocked, "test_mode": True})
+        self._set_campaign_state(campaign_id, CampaignState.SENT, {"sent": sent, "suppressed": blocked, "live": False, "demo_only": True})
         self._set_campaign_state(campaign_id, CampaignState.WAITING_REPLY)
-        return {"sent": sent, "suppressed": blocked, "live": False, "provider": "fake"}
+        return {"sent": sent, "suppressed": blocked, "live": False, "provider": "fake", "demo_only": True}
 
     # ----- replies and follow-up -----
     def process_inbound(self, campaign_id: str, message: InboundMessage) -> dict[str, Any]:
         campaign = self.campaign(campaign_id)
-        row = self.db.fetchone("SELECT id,company_id FROM contacts WHERE business_email=?", (normalize_email(message.sender_email),))
+        config = self._config(campaign_id)
+        headers = message.headers or {}
+        account = self.email_account(config.sender_account_id or "")
+        test_mode = account["provider"] != "fake"
+        recipient = self.test_recipient(config.test_recipient_id, verified=True) if test_mode and config.test_recipient_id else None
+        if test_mode and (not recipient or normalize_email(message.sender_email) != recipient["email_address"] or headers.get("X-Outreach-Agent-Test-Matched") != "true"):
+            # Never classify arbitrary/private inbox mail as a test reply.
+            self.db.audit("Unrelated Inbox Message Ignored", campaign_id, "inbound_message", message.message_id, {})
+            return {"status": "ignored_unrelated", "mode": "TEST"}
+        row = None if test_mode else self.db.fetchone("SELECT id,company_id FROM contacts WHERE business_email=?", (normalize_email(message.sender_email),))
         company_id = row["company_id"] if row else None
         contact_id = row["id"] if row else message.contact_id
         inbound_id = message.message_id
-        headers = message.headers or {}
-        self.db.execute("INSERT OR IGNORE INTO inbound_messages(id,campaign_id,company_id,contact_id,sender_email,subject,body,headers_json,in_reply_to,references_json,provider_uid,received_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (inbound_id, campaign_id, company_id, contact_id, normalize_email(message.sender_email), message.subject, message.body, json_dumps(headers), headers.get("In-Reply-To", ""), json_dumps(headers.get("References", "").split()), headers.get("X-Provider-UID", ""), utc_now()))
+        self.db.execute("INSERT OR IGNORE INTO inbound_messages(id,campaign_id,company_id,contact_id,sender_email,subject,body,headers_json,in_reply_to,references_json,provider_uid,delivery_mode,test_recipient_id,received_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (inbound_id, campaign_id, company_id, contact_id, normalize_email(message.sender_email), message.subject, message.body, json_dumps(headers), headers.get("In-Reply-To", ""), json_dumps(headers.get("References", "").split()), headers.get("X-Provider-UID", ""), "TEST" if test_mode else "DEMO", recipient["id"] if recipient else None, utc_now()))
         gate = gate_message(message.subject, message.sender_email, message.body)
         if gate:
             self.db.execute("INSERT OR REPLACE INTO message_types(inbound_message_id,category,effective_reply,details_json) VALUES(?,?,?,?)", (inbound_id, gate["category"], int(gate["effective_reply"]), json_dumps(gate)))
             if gate["kind"] == "suppression":
+                if test_mode:
+                    self.db.execute("INSERT INTO test_suppressions(campaign_id,test_recipient_id,email_address,reason,created_at) VALUES(?,?,?,?,?)", (campaign_id, recipient["id"] if recipient else None, normalize_email(message.sender_email), "explicit opt-out", utc_now()))
+                    self.db.audit("Test Suppression Added", campaign_id, "test_recipient", recipient["id"] if recipient else None, {})
+                    return {"status": "TEST_SUPPRESSED", "mode": "TEST", **gate}
                 self.suppression.add("global", "EMAIL", message.sender_email, "explicit opt-out", "reply_gate")
                 if company_id:
                     self.db.execute("UPDATE campaign_contacts SET current_state=?,updated_at=? WHERE campaign_id=? AND company_id=?", (CampaignState.SUPPRESSED, utc_now(), campaign_id, company_id))
@@ -967,12 +1132,16 @@ class CampaignEngine:
         intent = classification.get("intent") or classification.get("category")
         self.db.execute("UPDATE reply_classifications SET intent=?,confidence=?,rationale=? WHERE inbound_message_id=?", (intent, classification.get("confidence"), classification.get("rationale"), inbound_id))
         self.db.audit("Human Reply Classified", campaign_id, "inbound_message", inbound_id, classification)
-        config = self._config(campaign_id)
         # The deterministic supplied-Skill gate already suppresses known explicit
         # opt-outs before the model runs. An AI DNC label after that gate can be an
         # ordinary rejection (for example, "not interested"). Preserve the Skill's
         # Human Reply First policy by reviewing it unless the campaign explicitly
         # opts into broader suppression.
+        if test_mode:
+            if intent == "DO_NOT_CONTACT":
+                self.db.execute("INSERT INTO test_suppressions(campaign_id,test_recipient_id,email_address,reason,created_at) VALUES(?,?,?,?,?)", (campaign_id, recipient["id"] if recipient else None, normalize_email(message.sender_email), "classified test do-not-contact", utc_now()))
+            self.db.audit("Test Reply Classified", campaign_id, "inbound_message", inbound_id, {"intent": intent, "mode": "TEST"})
+            return {"status": "classified", "mode": "TEST", **classification}
         ordinary_dnc = intent == "DO_NOT_CONTACT"
         suppress_classified_dnc = ordinary_dnc and config.ordinary_rejection_policy.lower() == "suppress"
         if company_id:
@@ -1038,7 +1207,10 @@ class CampaignEngine:
 
     # ----- analytics and views -----
     def preview(self, campaign_id: str) -> list[dict[str, Any]]:
-        return [dict(x) for x in self.db.fetchall("SELECT company_id,recipient_email,subject,body,tracking_url,status,missing_variables_json FROM outbound_messages WHERE campaign_id=? ORDER BY created_at", (campaign_id,))]
+        # Include the immutable outbound message id so the UI can bind a Test
+        # Send to exactly one selected draft.  The id is the source of truth;
+        # callers must not reconstruct it from company/contact data.
+        return [dict(x) for x in self.db.fetchall("SELECT id,company_id,contact_id,recipient_email,subject,body,tracking_url,status,missing_variables_json FROM outbound_messages WHERE campaign_id=? ORDER BY created_at", (campaign_id,))]
 
     def status(self, campaign_id: str) -> dict[str, Any]:
         campaign = self.campaign(campaign_id)
@@ -1052,10 +1224,14 @@ class CampaignEngine:
         Production and test clicks are intentionally separate: a test recipient
         can validate the redirect without inflating production engagement.
         """
-        sent = self.db.fetchone("SELECT COUNT(*) n FROM outbound_messages WHERE campaign_id=? AND status='sent'", (campaign_id,))["n"]
-        replies = self.db.fetchone("SELECT COUNT(*) n FROM inbound_messages WHERE campaign_id=?", (campaign_id,))["n"]
-        human = self.db.fetchone("SELECT COUNT(*) n FROM message_types mt JOIN inbound_messages im ON im.id=mt.inbound_message_id WHERE im.campaign_id=? AND mt.effective_reply=1", (campaign_id,))["n"]
-        interested = self.db.fetchone("SELECT COUNT(*) n FROM reply_classifications rc JOIN inbound_messages im ON im.id=rc.inbound_message_id WHERE im.campaign_id=? AND rc.intent='INTERESTED'", (campaign_id,))["n"]
+        # Legacy local Demo workflow remains visible in the existing primary metrics,
+        # while real TEST delivery is strictly excluded from it.
+        sent = self.db.fetchone("SELECT COUNT(*) n FROM outbound_messages WHERE campaign_id=? AND status='sent' AND COALESCE(delivery_mode,'PRODUCTION')!='TEST'", (campaign_id,))["n"]
+        replies = self.db.fetchone("SELECT COUNT(*) n FROM inbound_messages WHERE campaign_id=? AND COALESCE(delivery_mode,'PRODUCTION')!='TEST'", (campaign_id,))["n"]
+        human = self.db.fetchone("SELECT COUNT(*) n FROM message_types mt JOIN inbound_messages im ON im.id=mt.inbound_message_id WHERE im.campaign_id=? AND mt.effective_reply=1 AND COALESCE(im.delivery_mode,'PRODUCTION')!='TEST'", (campaign_id,))["n"]
+        interested = self.db.fetchone("SELECT COUNT(*) n FROM reply_classifications rc JOIN inbound_messages im ON im.id=rc.inbound_message_id WHERE im.campaign_id=? AND rc.intent='INTERESTED' AND COALESCE(im.delivery_mode,'PRODUCTION')!='TEST'", (campaign_id,))["n"]
+        test_replies = self.db.fetchone("SELECT COUNT(*) n FROM inbound_messages WHERE campaign_id=? AND delivery_mode='TEST'", (campaign_id,))["n"]
+        test_interested = self.db.fetchone("SELECT COUNT(*) n FROM reply_classifications rc JOIN inbound_messages im ON im.id=rc.inbound_message_id WHERE im.campaign_id=? AND im.delivery_mode='TEST' AND rc.intent='INTERESTED'", (campaign_id,))["n"]
         click_metrics = {row["event_type"]: dict(row) for row in self.db.fetchall(
             "SELECT event_type,COUNT(*) AS clicks,COUNT(DISTINCT tracking_token_id) AS unique_clickers,MIN(clicked_at) AS first_clicked_at,MAX(clicked_at) AS last_clicked_at "
             "FROM tracking_click_events WHERE campaign_id=? GROUP BY event_type", (campaign_id,)
@@ -1094,7 +1270,10 @@ class CampaignEngine:
             "production_last_clicked_at": production.get("last_clicked_at"),
             "test_first_clicked_at": test.get("first_clicked_at"), "test_last_clicked_at": test.get("last_clicked_at"),
             "reply_rate": rate(replies, sent), "interested_rate": rate(interested, human),
-            "click_rate": rate(production_unique, sent), "breakdown": breakdown,
+            "click_rate": rate(production_unique, sent), "test_replies": int(test_replies),
+            "test_interested": int(test_interested),
+            "test_emails_sent": self.db.fetchone("SELECT COUNT(*) n FROM test_send_audits WHERE campaign_id=? AND status='sent'", (campaign_id,))["n"],
+            "breakdown": breakdown,
         }
 
     def _count_intent(self, campaign_id: str, intent: str) -> int:
@@ -1102,4 +1281,4 @@ class CampaignEngine:
 
 
 def demo_config(sender_account_id: str, test_channel_id: str, template: tuple[str, int] | None = None) -> CampaignConfig:
-    return CampaignConfig(name="Demo California Golf Outreach", customer_type="Golf Course", icp_description="Commercial golf courses with official websites", include_conditions=["private"], exclude_conditions=["mini golf", "golf shop"], country="US", admin_level_1=["California"], research_fields=["Company Name", "Official Website", "Private / Public", "Number of Holes"], custom_research_fields=["Recent Renovation"], research_notes="Prioritize real commercial facilities.", target_recipient_role="General Manager", product_or_service="course maintenance support", value_proposition="We help commercial facilities reduce maintenance friction.", cta="Would you be open to a short conversation?", website_url="https://example.com/landing", sender_account_id=sender_account_id, test_email="qa@example.com", test_notification_channel_id=test_channel_id, follow_up_rules={"enabled": True, "delay_days": 5, "max_steps": 1}, sending_limits={"per_run": 10, "per_day": 10}, template_id=template[0] if template else None, template_version=template[1] if template else None)
+    return CampaignConfig(name="Demo California Golf Outreach", customer_type="Golf Course", icp_description="Commercial golf courses with official websites", include_conditions=["private"], exclude_conditions=["mini golf", "golf shop"], country="US", admin_level_1=["California"], research_fields=["Company Name", "Official Website", "Private / Public", "Number of Holes"], custom_research_fields=["Recent Renovation"], research_notes="Prioritize real commercial facilities.", target_recipient_role="General Manager", product_or_service="course maintenance support", value_proposition="We help commercial facilities reduce maintenance friction.", cta="Would you be open to a short conversation?", website_url="https://example.com/landing", sender_account_id=sender_account_id, email_test_mode="DEMO", test_email="qa@example.test", test_notification_channel_id=test_channel_id, follow_up_rules={"enabled": True, "delay_days": 5, "max_steps": 1}, sending_limits={"per_run": 10, "per_day": 10}, template_id=template[0] if template else None, template_version=template[1] if template else None)
