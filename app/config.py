@@ -77,3 +77,61 @@ def test_recipient_limit() -> int:
         return max(1, int(os.getenv("TEST_RECIPIENT_LIMIT", "5")))
     except ValueError:
         return 5
+
+
+def production_pilot_enabled() -> bool:
+    """Global opt-in for real customer outreach; disabled by default."""
+    return os.getenv("PRODUCTION_PILOT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def production_pilot_daily_limit() -> int:
+    try:
+        return max(1, int(os.getenv("PRODUCTION_PILOT_DAILY_LIMIT", "20")))
+    except ValueError:
+        return 20
+
+
+def production_pilot_max_batch() -> int:
+    try:
+        return max(1, int(os.getenv("PRODUCTION_PILOT_MAX_BATCH", "5")))
+    except ValueError:
+        return 5
+
+
+def production_min_interval_seconds() -> int:
+    try:
+        return max(0, int(os.getenv("PRODUCTION_MIN_INTERVAL_SECONDS", "60")))
+    except ValueError:
+        return 60
+
+
+def reply_monitor_interval_seconds() -> int:
+    try:
+        return max(30, int(os.getenv("REPLY_MONITOR_INTERVAL_SECONDS", "300")))
+    except ValueError:
+        return 300
+
+
+def recent_activity_limit() -> int:
+    """Maximum number of visible Dashboard activity rows."""
+    try:
+        return max(1, int(os.getenv("RECENT_ACTIVITY_LIMIT", "20")))
+    except ValueError:
+        return 20
+
+
+def trash_retention_days() -> int:
+    """Retention period for ordinary user-managed data in Trash."""
+    try:
+        return max(1, int(os.getenv("TRASH_RETENTION_DAYS", "30")))
+    except ValueError:
+        return 30
+
+
+def tracking_gateway_url() -> str:
+    return os.getenv("TRACKING_GATEWAY_URL", "").strip().rstrip("/")
+
+
+def tracking_gateway_api_key() -> str:
+    """Runtime-only key. Never persist or include it in audit/log output."""
+    return os.getenv("TRACKING_GATEWAY_API_KEY", "").strip()
