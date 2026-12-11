@@ -372,7 +372,7 @@ class Phase3WebTest(unittest.TestCase):
         self.web.engine.sync_test_replies = Mock(return_value={
             "matched": 0, "accounts_checked": 1, "warnings": 1,
             "account_results": [{
-                "account_id": "gmail-1", "account_display": "Megan <luv.beat.sporty@gmail.com>",
+                "account_id": "gmail-1", "account_display": "Megan <megan@example.invalid>",
                 "checked_successfully": False, "new_matching_replies": 0,
                 "diagnostic_code": "UID_SEARCH_FAILED", "reason": "The Gmail mailbox search could not be completed.",
                 "stage_results": stages, "last_processed_uid_before": "90", "last_processed_uid_after": "90",
@@ -384,7 +384,7 @@ class Phase3WebTest(unittest.TestCase):
         self.assertIn("Reply sync incomplete.", page)
         self.assertIn("No conclusion can be made about new replies", page)
         self.assertNotIn("Reply sync complete. No new matching replies found.", page)
-        self.assertIn("Megan &lt;luv.beat.sporty@gmail.com&gt;", page)
+        self.assertIn("Megan &lt;megan@example.invalid&gt;", page)
         self.assertIn("UID_SEARCH_FAILED", page)
         self.assertIn("UID SEARCH: <b>FAIL</b>", page)
         self.assertNotIn("Request blocked", page)
