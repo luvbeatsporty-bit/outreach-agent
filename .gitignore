@@ -61,3 +61,15 @@ campaign-preflight/
 
 # Local Codex/Lark agent instructions; not required by the application runtime
 .agents/
+
+# Phase 1 safety isolation: local database backup with real contact data (never commit)
+data/outreach.db.backup-before-migration-20260824
+
+# Phase 1 safety isolation: locally generated email assets (one contains real personal contact details)
+data/email_assets/
+
+# Phase 1 safety isolation: internal development handoff notes (not public product docs)
+HANDOFF.md
+CODEX_HANDOFF_PHASE8_11_COMPLETE.md
+CODEX_HANDOFF_PRODUCT_SIMPLIFICATION.md
+CODEX_REUSABLE_THREAD_HANDOFF.md
