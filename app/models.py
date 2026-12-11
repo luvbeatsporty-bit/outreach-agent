@@ -114,3 +114,6 @@ class InboundMessage:
     company_name: str = ""
     contact_id: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
+    # Clean presentation/classification text is separate from the parsed raw
+    # inbound body so quoted history remains available for audit/reprocessing.
+    clean_reply_text: str = ""
