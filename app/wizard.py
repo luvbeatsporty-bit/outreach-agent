@@ -29,7 +29,7 @@ def create_campaign_wizard(*, input_fn: InputFn = input, schema_suggester=None) 
     """Interactive, side-effect-free campaign configuration wizard.
 
     It only builds CampaignConfig. The caller is responsible for persistence and
-    must keep live_send disabled in Phase 2A.
+    never sends email; Production remains a separate, manually confirmed Local Production Pilot flow in the Web App.
     """
     print("\n1/7 Target Customer")
     name = _ask(input_fn, "Campaign name", required=True)
@@ -46,8 +46,8 @@ def create_campaign_wizard(*, input_fn: InputFn = input, schema_suggester=None) 
     admin_level_2 = _list(input_fn, "Counties / districts (optional)")
     cities = _list(input_fn, "Cities / localities")
 
-    print("\n3/7 Research")
-    research_mode = _ask(input_fn, "Research mode", "ai_discovery_ai_research")
+    print("\n3/7 Get Leads")
+    research_mode = _ask(input_fn, "Research mode", "upload_existing_research")
     base = CampaignConfig(name=name, customer_type=customer_type, icp_description=icp, country=country,
                           include_conditions=include, exclude_conditions=exclude,
                           additional_target_notes=target_notes, geography_scope=scope,
@@ -92,7 +92,7 @@ def create_campaign_wizard(*, input_fn: InputFn = input, schema_suggester=None) 
     website = _ask(input_fn, "Destination website URL")
     tracking = _ask(input_fn, "Enable local tracking links (yes/no)", "yes").lower() not in {"no", "n", "false", "0"}
 
-    print("\n6/7 Execution (Phase 2B: real delivery is TEST-ONLY; customer lead sending remains hard-blocked)")
+    print("\n6/7 Execution (DEMO / TEST setup; Production uses the separate manual Pilot in the Web App)")
     sender = _ask(input_fn, "Sender account ID")
     test_email = _ask(input_fn, "Test email")
     test_channel = _ask(input_fn, "Test notification channel ID")

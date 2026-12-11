@@ -72,11 +72,15 @@ class Phase2ATest(unittest.TestCase):
 
     def test_phase1_database_migrates_admin_level_2_column(self):
         legacy_path = Path(self.tmp.name) / "legacy-phase1.sqlite3"
-        with sqlite3.connect(legacy_path) as legacy:
+        legacy = sqlite3.connect(legacy_path)
+        try:
             legacy.execute(
                 "CREATE TABLE geographies (id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT NOT NULL, "
                 "country TEXT NOT NULL, admin_level_1 TEXT, city TEXT, scope TEXT)"
             )
+            legacy.commit()
+        finally:
+            legacy.close()
         migrated = Database(legacy_path)
         try:
             columns = {row["name"] for row in migrated.fetchall("PRAGMA table_info(geographies)")}
@@ -179,7 +183,7 @@ class Phase2ATest(unittest.TestCase):
         self.assertEqual(result["qualified"], 1)
         self.assertEqual(result["needs_review"], 1)
         rows = self.db.fetchall("SELECT qualification_status,qualification_reason,qualification_confidence FROM campaign_contacts WHERE campaign_id=?", (campaign,))
-        self.assertEqual({r["qualification_status"] for r in rows}, {"qualified", "uncertain"})
+        self.assertEqual({r["qualification_status"] for r in rows}, {"qualified", "needs_review"})
 
     def test_csv_import_upload_only_preserves_mapping_and_does_not_enrich(self):
         source = Path(self.tmp.name) / "existing.csv"

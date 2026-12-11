@@ -59,7 +59,7 @@ class Phase2BTest(unittest.TestCase):
             settings = ProviderSettings.from_env()
             self.assertFalse(settings.openai_available)
         source = Path(self.temp.name) / "research.csv"
-        source.write_text("Company,Website,Email,Recent Renovation\nClub One,https://club.example,owner@club.example,2025 clubhouse upgrade\n", encoding="utf-8")
+        source.write_text("Company,Website,Email,Recent Renovation,Business Type\nClub One,https://club.example,owner@club.example,2025 clubhouse upgrade,Golf Course\n", encoding="utf-8")
         template = self.engine.add_template("Import", "Hello {{first_name}}", "{{company_name}}: {{recent_renovation}} {{tracked_website_url}}")
         campaign = self.engine.create_campaign(self.config(template_id=template[0], template_version=template[1]))
         result = self.engine.import_existing_research(campaign, str(source))
@@ -103,7 +103,9 @@ class Phase2BTest(unittest.TestCase):
                 provider.send_email(sender="me@test", recipient="lead@example.test", subject="x", body="x", live=False, metadata={"approved_test_recipient": "mine@example.test"})
             result = provider.send_email(sender="me@test", recipient="mine@example.test", subject="Hello", body="Body", live=False, metadata={"campaign_id": "cmp", "approved_test_recipient": "mine@example.test", "campaign_recipient": False})
         self.assertEqual(result["status"], "sent")
-        self.assertEqual(SMTP.sent[0]["Subject"], "[TEST] Hello")
+        self.assertEqual(SMTP.sent[0]["Subject"], "Hello")
+        self.assertEqual(SMTP.sent[0].get_content().strip(), "Body")
+        self.assertEqual(SMTP.sent[0]["X-Outreach-Test-Only"], "true")
 
     def test_feishu_provider_contract_is_env_backed_test_only(self):
         class Response:
@@ -159,7 +161,7 @@ class Phase2BTest(unittest.TestCase):
         template = self.engine.add_template("Simple", "Hi {company_name}", "Hi {contact_name}")
         campaign = self.engine.create_campaign(self.config(template_id=template[0], template_version=template[1]), live_send=True)
         source = Path(self.temp.name) / "research.csv"
-        source.write_text("Company,Website,Contact,Email\nClub One,https://club.example,Sam,sam@club.example\n", encoding="utf-8")
+        source.write_text("Company,Website,Contact,Email,Business Type\nClub One,https://club.example,Sam,sam@club.example,Golf Course\n", encoding="utf-8")
         self.engine.import_existing_research(campaign, str(source)); self.engine.generate(campaign); self.engine.send_test(campaign); self.engine.approve(campaign)
         self.engine.email = _RealButNoNetwork()
         with self.assertRaisesRegex(RuntimeError, "hard-blocks customer/lead"):
