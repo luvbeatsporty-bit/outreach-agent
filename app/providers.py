@@ -19,7 +19,7 @@ class ResearchProvider(Protocol):
 
 class EmailProvider(Protocol):
     def test_connection(self, account: dict[str, Any]) -> dict[str, Any]: ...
-    def send_email(self, *, sender: str, recipient: str, subject: str, body: str, live: bool, metadata: dict[str, Any]) -> dict[str, Any]: ...
+    def send_email(self, *, sender: str, recipient: str, subject: str, body: str, live: bool, metadata: dict[str, Any], html_body: str | None = None, inline_assets: list[dict[str, Any]] | None = None) -> dict[str, Any]: ...
 
 
 class NotificationProvider(Protocol):
@@ -33,8 +33,8 @@ class ReplyClassifier(Protocol):
 class FakeSearchProvider:
     def __init__(self, leads: list[Lead] | None = None):
         self.leads = leads or [
-            Lead("golf-001", "Pine Valley Resort", "https://pine.example", "US", "California", "San Diego", "Golf Course", "Private 18-hole resort course with on-site hotel", ["https://pine.example/about"]),
-            Lead("golf-002", "Ocean Links Club", "https://ocean.example", "US", "California", "Monterey", "Golf Course", "Private golf club", ["https://ocean.example"]),
+            Lead("golf-001", "Pine Valley Resort", "https://pine.example", "US", "California", "San Diego", "Golf Course", "Private 18-hole Golf Course resort with on-site hotel", ["https://pine.example/about"]),
+            Lead("golf-002", "Ocean Links Club", "https://ocean.example", "US", "California", "Monterey", "Golf Course", "Private Golf Course club", ["https://ocean.example"]),
             Lead("golf-003", "City Mini Golf", "https://mini.example", "US", "California", "San Diego", "Golf Course", "Family mini golf entertainment center", ["https://mini.example"]),
             Lead("golf-004", "Pine Valley Resort Duplicate", "https://pine.example", "US", "California", "San Diego", "Golf Course", "Duplicate directory result", ["https://directory.example/pine"]),
         ]
@@ -92,12 +92,12 @@ class FakeEmailProvider:
         self.connections.append(account["email_address"])
         return {"ok": True, "provider": account.get("provider", "fake"), "email_address": account["email_address"]}
 
-    def send_email(self, *, sender: str, recipient: str, subject: str, body: str, live: bool, metadata: dict[str, Any]) -> dict[str, Any]:
+    def send_email(self, *, sender: str, recipient: str, subject: str, body: str, live: bool, metadata: dict[str, Any], html_body: str | None = None, inline_assets: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         if live and not metadata.get("approved"):
             raise PermissionError("live send requires approved campaign")
-        message = {"provider_message_id": f"fake-{uuid.uuid4().hex[:12]}", "sender": sender, "recipient": recipient, "subject": subject, "body": body, "live": live, "metadata": metadata}
+        message = {"provider_message_id": f"fake-{uuid.uuid4().hex[:12]}", "sender": sender, "recipient": recipient, "subject": subject, "body": body, "html_body": html_body, "inline_assets": inline_assets or [], "live": live, "metadata": metadata}
         self.sent.append(message)
-        return {"ok": True, **message}
+        return {"ok": True, "status": "sent", **message}
 
 
 class FakeNotificationProvider:

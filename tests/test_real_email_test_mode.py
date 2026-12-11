@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 
 from app.credential_store import MemoryCredentialStore
 from app.db import Database, utc_now
-from app.email_connector import AccountEmailRouter, EmailConnectorError
+from app.email_connector import AccountEmailRouter, EmailConnectorError, ReplySyncStageError
 from app.models import CampaignConfig, InboundMessage
 from app.web import LocalWebApp
 from app.states import CampaignState
@@ -39,7 +39,7 @@ class TestOnlyRouterSpy:
 
     def send_email(self, **kwargs):
         self.sent.append(dict(kwargs))
-        return {"provider_message_id": f"test-spy-{len(self.sent)}", "status": "sent", "mode": "TEST", "test_only": True}
+        return {"provider_message_id": f"<test-spy-{len(self.sent)}@outreach-agent.local>", "status": "sent", "mode": "TEST", "test_only": True}
 
     def fetch_test_replies(self, **kwargs):
         self.fetch_calls.append(dict(kwargs))
@@ -68,9 +68,20 @@ class RealEmailTestModeTest(unittest.TestCase):
         self.db = Database(Path(self.temp.name) / "real-test-mode.sqlite3")
         self.router = TestOnlyRouterSpy()
         self.engine = CampaignEngine(self.db, email=self.router)
+        # Hermetic stand-in for a real connected Gmail Sender.  The dummy
+        # reference is deliberately non-secret; it lets the new production
+        # eligibility revalidation exercise the same persisted invariants
+        # without using a real credential store or network.
         self.sender_id = self.engine.add_email_account(
-            "My connected test sender", "generic_smtp_imap", "sender@example.com",
+            "My connected Google Workspace sender", "gmail", "sender@example.com",
+            credential_reference="test-spy-credential-ref",
             capabilities={"send": True, "receive": True, "reply_monitor": True},
+            connection_status={"send": {"ok": True}, "receive": {"ok": True}, "reply_sync_status": "READY"},
+        )
+        self.template_id, self.template_version = self.engine.add_template(
+            "Restricted Test Template",
+            "Hello {{company_name}}",
+            "Personalized for {{company_name}}",
         )
 
     def tearDown(self) -> None:
@@ -89,7 +100,7 @@ class RealEmailTestModeTest(unittest.TestCase):
         campaign_id = self.engine.create_campaign(CampaignConfig(
             name="Restricted real test", customer_type="Golf Course", icp_description="Official golf courses", country="United States",
             sender_account_id=self.sender_id, email_test_mode="TEST", test_recipient_id=recipient_id,
-            tracking_enabled=False,
+            tracking_enabled=False, template_id=self.template_id, template_version=self.template_version,
         ))
         self.db.execute("UPDATE campaigns SET status=? WHERE id=?", (CampaignState.TEST_READY, campaign_id))
         company_id = f"company-{draft_id}"
@@ -98,8 +109,8 @@ class RealEmailTestModeTest(unittest.TestCase):
             (company_id, f"ABC Golf Club {draft_id}", f"https://{draft_id}.club.example", "United States", "California", "Los Angeles", "Golf Course", "", "{}", "[]", "IN_SCOPE", utc_now()),
         )
         self.db.execute(
-            "INSERT INTO outbound_messages(id,campaign_id,company_id,sender_account_id,recipient_email,subject,body,message_kind,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (draft_id, campaign_id, company_id, self.sender_id, "lead@abc-golf.example", "Hello", "Personalized for ABC Golf Club", "OUTREACH", "draft", utc_now()),
+            "INSERT INTO outbound_messages(id,campaign_id,company_id,sender_account_id,recipient_email,subject,body,template_id,template_version,message_kind,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (draft_id, campaign_id, company_id, self.sender_id, "lead@abc-golf.example", "Hello", "Personalized for ABC Golf Club", self.template_id, self.template_version, "OUTREACH", "draft", utc_now()),
         )
         return campaign_id
 
@@ -163,6 +174,37 @@ class RealEmailTestModeTest(unittest.TestCase):
         self.assertEqual(audit["test_recipient_id"], recipient_id)
         self.assertEqual(audit["recipient_snapshot"], "owner.personal@example.net")
 
+    def test_campaign_test_recipient_binding_is_revalidated_without_fallback_or_override(self):
+        recipient_id = self._verified_recipient("bound.owner@example.net")
+        other_id = self._verified_recipient("other.owner@example.net")
+        campaign_id = self._test_campaign(recipient_id)
+
+        with self.assertRaisesRegex(ValueError, "does not match this Campaign"):
+            self.engine.send_test(campaign_id, "draft-1", test_recipient_id=other_id)
+        self.assertEqual(len(self.router.sent), 0)
+
+        self.engine.assign_campaign_test_recipient(campaign_id, None)
+        with self.assertRaisesRegex(ValueError, "Choose a verified Test Recipient"):
+            self.engine.send_test(campaign_id, "draft-1")
+        self.assertEqual(len(self.router.sent), 0)
+
+        self.engine.assign_campaign_test_recipient(campaign_id, recipient_id)
+        self.engine.update_test_recipient(recipient_id, active=False)
+        with self.assertRaisesRegex(ValueError, "VERIFICATION_REQUIRED"):
+            self.engine.send_test(campaign_id, "draft-1", test_recipient_id=recipient_id)
+        self.assertEqual(len(self.router.sent), 0)
+
+    def test_real_test_destination_never_uses_sender_or_intended_lead(self):
+        recipient_id = self._verified_recipient("verified.target@example.net")
+        campaign_id = self._test_campaign(recipient_id)
+        result = self.engine.send_test(
+            campaign_id, "draft-1", sender_account_id=self.sender_id, test_recipient_id=recipient_id,
+        )
+        self.assertEqual(result["recipient"], "verified.target@example.net")
+        self.assertNotEqual(result["recipient"], "sender@example.com")
+        self.assertNotEqual(result["recipient"], "lead@abc-golf.example")
+        self.assertEqual(self.router.sent[-1]["recipient"], "verified.target@example.net")
+
     def test_unverified_recipient_daily_limit_and_production_start_are_blocked(self):
         recipient_id = self.engine.add_test_recipient("Unverified", "owner.personal@example.net")
         campaign_id = self._test_campaign(recipient_id)
@@ -200,6 +242,134 @@ class RealEmailTestModeTest(unittest.TestCase):
         analytics = self.engine.analytics(campaign_id)
         self.assertEqual(analytics["test_replies"], 1)
         self.assertEqual(analytics["replies"], 0)
+
+    def test_real_test_delivery_preserves_draft_visible_content_and_audits_internal_mode(self):
+        recipient_id = self._verified_recipient()
+        campaign_id = self._test_campaign(recipient_id)
+        self.db.execute(
+            "UPDATE outbound_messages SET subject=?,body=?,html_body=?,plain_body=? WHERE id='draft-1'",
+            ("On-Course Demo for ABC Golf Club?", "Hi Emily,\n\nProduction-identical text.",
+             "<p>Hi Emily,</p><p>Production-identical HTML.</p>", "Hi Emily,\n\nProduction-identical text."),
+        )
+        result = self.engine.send_test(campaign_id, "draft-1")
+        sent = self.router.sent[-1]
+        self.assertEqual(sent["recipient"], "owner.personal@example.net")
+        self.assertEqual(sent["subject"], "On-Course Demo for ABC Golf Club?")
+        self.assertEqual(sent["body"], "Hi Emily,\n\nProduction-identical text.")
+        self.assertEqual(sent["html_body"], "<p>Hi Emily,</p><p>Production-identical HTML.</p>")
+        self.assertNotIn("[TEST]", str(sent["subject"]))
+        self.assertNotIn("TEST campaign email", str(sent["body"]))
+        stored = self.db.fetchone(
+            "SELECT provider_message_id,delivery_mode,test_recipient_id FROM outbound_messages WHERE id='draft-1'"
+        )
+        self.assertTrue(stored["provider_message_id"])
+        self.assertEqual(stored["delivery_mode"], "TEST")
+        self.assertEqual(stored["test_recipient_id"], recipient_id)
+        self.assertEqual(result["recipient"], "owner.personal@example.net")
+        audit = self.db.fetchone("SELECT mode,recipient_snapshot FROM test_send_audits WHERE campaign_id=?", (campaign_id,))
+        self.assertEqual(audit["mode"], "TEST")
+        self.assertEqual(audit["recipient_snapshot"], "owner.personal@example.net")
+
+    def test_references_reply_match_is_idempotent_and_keeps_test_identity_isolated(self):
+        recipient_id = self._verified_recipient()
+        campaign_id = self._test_campaign(recipient_id)
+        self.engine.send_test(campaign_id, "draft-1")
+        outbound_id = self.db.fetchone(
+            "SELECT provider_message_id FROM outbound_messages WHERE id='draft-1'"
+        )["provider_message_id"]
+        self.router.inbox = [InboundMessage(
+            "reply-by-references", "owner.personal@example.net", "Re: Hello",
+            "Interested. We'd be happy to arrange a demo.\n\nOn Sunday, Megan wrote:\n> Original campaign text",
+            headers={"References": f"<unrelated@local> {outbound_id}", "X-Provider-UID": "501"},
+        )]
+        first = self.engine.monitor_inbox(campaign_id)
+        self.assertEqual(first["matched"], 1)
+        stored = self.db.fetchone("SELECT sender_email,body,delivery_mode,company_id,contact_id FROM inbound_messages WHERE id='reply-by-references'")
+        self.assertEqual(stored["sender_email"], "owner.personal@example.net")
+        self.assertEqual(stored["delivery_mode"], "TEST")
+        self.assertIsNone(stored["company_id"])
+        self.assertIsNone(stored["contact_id"])
+        self.assertEqual(
+            self.db.fetchone("SELECT recipient_email FROM outbound_messages WHERE id='draft-1'")["recipient_email"],
+            "lead@abc-golf.example",
+        )
+        self.assertIn("Interested", stored["body"])
+        self.assertNotIn("owner.personal@example.net", self.db.fetchone(
+            "SELECT recipient_email FROM outbound_messages WHERE id='draft-1'"
+        )["recipient_email"])
+        second = self.engine.monitor_inbox(campaign_id)
+        self.assertEqual(second["matched"], 0)
+        self.assertEqual(self.db.fetchone("SELECT COUNT(*) AS n FROM inbound_messages WHERE id='reply-by-references'")["n"], 1)
+
+    def test_manual_sync_scans_ready_accounts_and_imports_only_matching_test_thread(self):
+        recipient_id = self._verified_recipient()
+        campaign_id = self._test_campaign(recipient_id)
+        self.engine.send_test(campaign_id, "draft-1")
+        outbound_id = self.db.fetchone(
+            "SELECT provider_message_id FROM outbound_messages WHERE id='draft-1'"
+        )["provider_message_id"]
+        self.router.inbox = [InboundMessage(
+            "reply-by-in-reply-to", "owner.personal@example.net", "Re: Hello",
+            "Interested. Please arrange a demo.",
+            headers={"In-Reply-To": outbound_id, "X-Provider-UID": "502"},
+        )]
+        result = self.engine.sync_test_replies()
+        self.assertEqual(result["accounts_checked"], 1)
+        self.assertEqual(result["campaigns_checked"], 1)
+        self.assertEqual(result["matched"], 1)
+        classification = self.db.fetchone(
+            "SELECT intent FROM reply_classifications WHERE inbound_message_id='reply-by-in-reply-to'"
+        )
+        self.assertEqual(classification["intent"], "INTERESTED")
+        self.assertEqual(self.db.fetchone(
+            "SELECT delivery_mode FROM inbound_messages WHERE id='reply-by-in-reply-to'"
+        )["delivery_mode"], "TEST")
+
+    def test_failed_account_scan_reports_stage_and_does_not_advance_checkpoint_or_stale_lock(self):
+        recipient_id = self._verified_recipient()
+        campaign_id = self._test_campaign(recipient_id)
+        self.engine.send_test(campaign_id, "draft-1")
+        self.db.execute(
+            "INSERT INTO mailbox_checkpoints(sender_account_id,last_checked_at,last_processed_uid,updated_at) VALUES(?,?,?,?)",
+            (self.sender_id, utc_now(), "77", utc_now()),
+        )
+
+        def fail_search(**_kwargs):
+            raise ReplySyncStageError({
+                "category": "UID_SEARCH_FAILED", "reason": "The Gmail mailbox search could not be completed.",
+                "stage_results": {"imap_connect": "PASS", "imap_ssl": "PASS", "imap_auth": "PASS", "mailbox_select": "PASS", "checkpoint": "PASS", "uid_search": "FAIL"},
+            })
+
+        self.router.fetch_test_replies = fail_search
+        failed = self.engine.sync_test_replies()
+        item = failed["account_results"][0]
+        self.assertFalse(item["checked_successfully"])
+        self.assertEqual(item["diagnostic_code"], "UID_SEARCH_FAILED")
+        self.assertEqual(item["stage_results"]["uid_search"], "FAIL")
+        self.assertEqual(self.db.fetchone("SELECT last_processed_uid FROM mailbox_checkpoints WHERE sender_account_id=?", (self.sender_id,))["last_processed_uid"], "77")
+
+        self.router.fetch_test_replies = lambda **_kwargs: []
+        retry = self.engine.sync_test_replies()
+        self.assertFalse(retry.get("busy"))
+        self.assertTrue(retry["account_results"][0]["checked_successfully"])
+        self.assertEqual(self.db.fetchone("SELECT last_processed_uid FROM mailbox_checkpoints WHERE sender_account_id=?", (self.sender_id,))["last_processed_uid"], "77")
+
+    def test_test_auto_reply_is_audited_but_not_promoted_as_interested(self):
+        recipient_id = self._verified_recipient()
+        campaign_id = self._test_campaign(recipient_id)
+        self.engine.send_test(campaign_id, "draft-1")
+        outbound_id = self.db.fetchone(
+            "SELECT provider_message_id FROM outbound_messages WHERE id='draft-1'"
+        )["provider_message_id"]
+        result = self.engine.process_inbound(campaign_id, InboundMessage(
+            "test-auto-reply", "owner.personal@example.net", "Automatic reply", "Out of office",
+            headers={"In-Reply-To": outbound_id, "X-Outreach-Agent-Test-Matched": "true", "X-Outreach-Agent-Mode": "test"},
+        ))
+        self.assertEqual(result["mode"], "TEST")
+        self.assertEqual(result["status"], CampaignState.AUTO_REPLY_IGNORED)
+        self.assertEqual(self.db.fetchone(
+            "SELECT COUNT(*) AS n FROM reply_classifications WHERE inbound_message_id='test-auto-reply'"
+        )["n"], 0)
 
     def test_send_only_sender_fails_safely_when_reply_monitoring_is_requested(self):
         self.router.receive = False
@@ -247,9 +417,26 @@ class RealEmailTestModeTest(unittest.TestCase):
         with patch.object(AccountEmailRouter, "_smtp", return_value=recorder):
             result = router.send_email(sender="smtp-sender@example.com", recipient="owner.smtp@example.net", subject="Hello", body="body", live=False, metadata=metadata)
         self.assertEqual(result["mode"], "TEST")
-        self.assertEqual(recorder.messages[0]["To"], "owner.smtp@example.net")
-        self.assertTrue(recorder.messages[0]["Subject"].startswith("[TEST]"))
-        self.assertEqual(recorder.messages[0]["X-Outreach-Agent-Test-Only"], "true")
+        plain = recorder.messages[0]
+        self.assertEqual(plain["To"], "owner.smtp@example.net")
+        self.assertEqual(plain["Subject"], "Hello")
+        self.assertEqual(plain.get_content().strip(), "body")
+        self.assertNotIn("TEST campaign email", plain.get_content())
+        self.assertTrue(plain["Message-ID"])
+        self.assertEqual(result["provider_message_id"], plain["Message-ID"])
+        self.assertEqual(plain["X-Outreach-Agent-Test-Only"], "true")
+        with patch.object(AccountEmailRouter, "_smtp", return_value=recorder):
+            rich = router.send_email(
+                sender="smtp-sender@example.com", recipient="owner.smtp@example.net", subject="Rich Hello",
+                body="Plain production-equivalent body", html_body="<p>Rich production-equivalent body</p>",
+                inline_assets=[], live=False, metadata=metadata,
+            )
+        rich_message = recorder.messages[1]
+        self.assertEqual(rich_message["Subject"], "Rich Hello")
+        self.assertEqual(rich_message.get_body(("plain",)).get_content().strip(), "Plain production-equivalent body")
+        self.assertEqual(rich_message.get_body(("html",)).get_content().strip(), "<p>Rich production-equivalent body</p>")
+        self.assertNotIn("TEST campaign email", rich_message.as_string())
+        self.assertNotEqual(rich["provider_message_id"], result["provider_message_id"])
         self.assertNotIn(password, Path(self.db.path).read_text("latin1"))
 
 

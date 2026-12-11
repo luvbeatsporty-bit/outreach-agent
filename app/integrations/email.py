@@ -61,11 +61,11 @@ class SMTPTestEmailProvider:
         msg = EmailMessage()
         msg["From"] = sender
         msg["To"] = recipient
-        msg["Subject"] = subject if subject.startswith("[TEST]") else f"[TEST] {subject}"
+        msg["Subject"] = subject
         msg["X-Outreach-Test-Only"] = "true"
         msg["X-Outreach-Campaign"] = str(metadata.get("campaign_id", ""))
         msg["Message-ID"] = f"<{uuid.uuid4().hex}@outreach-agent.local>"
-        msg.set_content("This is a TEST campaign email. No customer outreach was sent.\n\n" + body)
+        msg.set_content(body)
         try:
             if cfg["security"] == "starttls":
                 with smtplib.SMTP(cfg["host"], cfg["port"], timeout=20) as server:
