@@ -90,6 +90,86 @@ class GeographyDataTest(unittest.TestCase):
         self.assertEqual(legacy_config["admin_level_1"], ["California", "Nevada"])
         self.assertEqual(legacy_config["cities"], ["San Diego", "Las Vegas"])
 
+    def test_any_verified_node_can_stop_or_drill_down_without_expanding_scope(self):
+        wizard = self.web.handle("GET", "/campaigns/new")
+        self.assertIn("Use Entire Country", wizard.body)
+        self.assertIn("Use Entire ${item.display_name || item.name}", wizard.body)
+        self.assertIn("Use This Area", wizard.body)
+        self.assertIn("Explore Sub-areas →", wizard.body)
+        self.assertIn("Coverage: Entire selected area", wizard.body)
+        self.assertIn("Covered by ${covering.display_name || covering.name}", wizard.body)
+        self.assertIn("selected = selected.filter(chosen => !chosen.verified || !descendantsOf(chosen, item.id))", wizard.body)
+
+        england = self.post({
+            "name": "England final scope", "country_code": "GB",
+            "geography_scope": "selected_regions",
+            "geography_entities_json": json.dumps([search_locations("England", "GB")[0]]),
+            "customer_type": "Golf Course", "research_mode": "manual_add",
+        })
+        self.assertEqual(england.status, 303)
+        england_id = england.headers["Location"].split("?", 1)[0].rsplit("/", 1)[-1]
+        england_config = self.web.engine.campaign(england_id)["config"]
+        self.assertEqual([item["external_code"] for item in england_config["selected_locations"]], ["GB-ENG"])
+        self.assertEqual(england_config["admin_level_1"], ["England"])
+        self.assertEqual(england_config["admin_level_2"], [])
+        self.assertEqual(england_config["cities"], [])
+
+        greater_london = next(item for item in search_locations("Greater London", "GB") if item["level"] == "admin_level_2")
+        london = next(item for item in search_locations("London", "GB") if item["level"] == "city")
+        for label, location, expected_level in (("Greater London", greater_london, "admin_level_2"), ("London", london, "city")):
+            with self.subTest(label=label):
+                response = self.post({
+                    "name": f"{label} final scope", "country_code": "GB",
+                    "geography_scope": "selected_regions",
+                    "geography_entities_json": json.dumps([location]),
+                    "customer_type": "Golf Course", "research_mode": "manual_add",
+                })
+                self.assertEqual(response.status, 303)
+                campaign_id = response.headers["Location"].split("?", 1)[0].rsplit("/", 1)[-1]
+                selected = self.web.engine.campaign(campaign_id)["config"]["selected_locations"]
+                self.assertEqual(len(selected), 1)
+                self.assertEqual(selected[0]["level"], expected_level)
+                self.assertEqual(selected[0]["hierarchy"][-1], label if label != "London" else "London")
+
+    def test_select_areas_requires_an_explicit_area_and_entire_country_is_explicit(self):
+        incomplete = self.post({
+            "name": "Incomplete United Kingdom", "country_code": "GB",
+            "geography_scope": "selected_regions", "geography_entities_json": "[]",
+            "customer_type": "Golf Course", "research_mode": "manual_add",
+        })
+        self.assertEqual(incomplete.status, 400)
+        self.assertIn("Select at least one research area, or choose Use Entire Country.", incomplete.body)
+
+        entire = self.post({
+            "name": "Explicit United Kingdom", "country_code": "GB",
+            "geography_scope": "entire_country", "customer_type": "Golf Course",
+            "research_mode": "manual_add",
+        })
+        self.assertEqual(entire.status, 303)
+        campaign_id = entire.headers["Location"].split("?", 1)[0].rsplit("/", 1)[-1]
+        config = self.web.engine.campaign(campaign_id)["config"]
+        self.assertEqual(config["geography_scope"], "entire_country")
+        self.assertEqual(config["selected_locations"], [])
+
+    def test_web_submission_preserves_multiple_sibling_area_scopes(self):
+        greater_london = next(item for item in search_locations("Greater London", "GB") if item["level"] == "admin_level_2")
+        greater_manchester = next(item for item in search_locations("Greater Manchester", "GB") if item["level"] == "admin_level_2")
+        response = self.post({
+            "name": "London and Manchester regions", "country_code": "GB",
+            "geography_scope": "selected_regions",
+            "geography_entities_json": json.dumps([greater_london, greater_manchester]),
+            "customer_type": "Golf Course", "research_mode": "manual_add",
+        })
+        self.assertEqual(response.status, 303)
+        campaign_id = response.headers["Location"].split("?", 1)[0].rsplit("/", 1)[-1]
+        config = self.web.engine.campaign(campaign_id)["config"]
+        self.assertEqual(config["geography_scope"], "selected_regions")
+        self.assertEqual(
+            [item["external_code"] for item in config["selected_locations"]],
+            ["GB-ENG-LND", "GB-ENG-GTM"],
+        )
+        self.assertEqual(config["admin_level_2"], ["Greater London", "Greater Manchester"])
+
     def test_entire_country_and_taiwan_interoperability(self):
         whole = self.post({"name": "Argentina all", "country_code": "AR", "geography_scope": "entire_country", "customer_type": "Golf Course", "research_mode": "manual_add"})
         self.assertEqual(whole.status, 303)
@@ -213,4 +293,34 @@ class GeographyDataTest(unittest.TestCase):
         self.assertEqual(legacy_name[0]["external_code"], "CN-TW")
 
 
-if __name__ == "__main__": unittest.main()
+class GeographyReversibleSelectorUiTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self.temp.name) / "reversible-selector.sqlite3")
+        self.web = LocalWebApp(self.db, credential_store=MemoryCredentialStore())
+
+    def tearDown(self) -> None:
+        self.db.close(); self.temp.cleanup()
+
+    def test_selector_exposes_reversible_navigation_and_explicit_replacements(self):
+        page = self.web.handle("GET", "/campaigns/new")
+        self.assertEqual(page.status, 200)
+        for text in (
+            'id="location_navigator"', "let browseParentId = '';", "Selection and navigation are separate.",
+            '← Back to ${current.parent_name || meta?.name || \'Country\'}', "geography-crumb",
+            "Change", "Remove", "Remove Selection", "Keep Entire ${selectedCurrent.display_name || selectedCurrent.name}",
+            "Selecting specific areas will replace Entire", "Selecting Entire ${pending.parent.display_name || pending.parent.name} will replace",
+            "Affected scopes:", "Select ${item.display_name || item.name} instead",
+            "country.closest('form')?.addEventListener('submit', () => setScope(campaignScope()))",
+            'value="selected_regions" checked', "let entireCountrySelected = selectedScope() === 'entire_country';",
+            "None — select at least one research area, or choose Use Entire Country.",
+            "INCOMPLETE: Select at least one research area, or choose Use Entire Country.",
+            "selected.push(item); query.value = ''; renderAll();", "removeEntireCountryScope",
+            "Remove or replace the current Country scope before changing Country.",
+            "event.preventDefault()", "Entire Country remains selected. Choose a specific area to replace it, or remove the selection.",
+        ):
+            self.assertIn(text, page.body)
+
+
+if __name__ == "__main__":
+    unittest.main()

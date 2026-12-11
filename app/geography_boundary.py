@@ -165,22 +165,25 @@ def validate_lead_geography(campaign_geography: dict[str, Any], lead_geography: 
     scopes = effective_geography_scopes(campaign_geography)
     if entity is None:
         return BoundaryResult(GEOGRAPHY_UNVERIFIED, resolution_reason or "LOCATION_NOT_VERIFIED", failed_level=resolution_level or "location")
-    # A city-selected campaign must prove the city itself, but only after we
-    # determine whether the verified parent path is already outside the
-    # selected branch.  For example, Surrey/Guildford is OUTSIDE London even
-    # when Guildford is not present in the local city registry; an unknown city
-    # under England/Greater London remains GEOGRAPHY_UNVERIFIED because it could
-    # still be inside the selected branch.
-    if resolution_reason and any(x.get("level") in {"city", "locality"} for x in scopes):
-        potential_match = any(
+    # A partially resolved lead must never be guessed into a typed final scope.
+    # First determine whether its verified parent path is outside the selected
+    # branch. For example, Surrey/Guildford is OUTSIDE Greater London even when
+    # Guildford is absent from the city registry. But an unknown city under an
+    # explicitly selected England scope remains GEOGRAPHY_UNVERIFIED rather
+    # than being accepted merely because England is broad enough to contain it.
+    # Legacy campaigns without typed selections retain their historic
+    # state-wide compatibility behavior unless they selected a city/locality.
+    typed_scope_selected = bool(campaign_geography.get("selected_locations"))
+    if resolution_reason and (typed_scope_selected or any(x.get("level") in {"city", "locality"} for x in scopes)):
+        potential_match = not scopes or any(
             scope_entity
-            and (entity.id == scope_entity.id or _is_ancestor(entity, scope_entity))
+            and (entity.id == scope_entity.id or _is_ancestor(scope_entity, entity) or _is_ancestor(entity, scope_entity))
             for scope in scopes
             for scope_entity in [geography.entity_for_id(scope.get("id") or scope.get("external_code", ""))]
             if scope_entity
         )
         if potential_match:
-            return BoundaryResult(GEOGRAPHY_UNVERIFIED, resolution_reason, matched_scope=scopes[0] if scopes else None, normalized_location=normalized, failed_level=resolution_level or "location")
+            return BoundaryResult(GEOGRAPHY_UNVERIFIED, resolution_reason, matched_scope=scopes[0] if scopes else _entity_dict(country), normalized_location=normalized, failed_level=resolution_level or "location")
         deepest = scopes[0] if scopes else None
         return BoundaryResult(OUTSIDE_GEOGRAPHY, "CITY_OUTSIDE_SELECTED_SCOPE", matched_scope=deepest, normalized_location=normalized, failed_level="city")
     if not scopes:
