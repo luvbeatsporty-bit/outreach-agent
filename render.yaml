@@ -1,23 +1,24 @@
+# Public deployment is deliberately tracking-only. Do NOT deploy the local
+# Outreach Agent Web App, its SQLite campaign data, or mailbox credentials.
 services:
   - type: web
-    name: outreach-agent-megan
+    name: outreach-agent-tracking-gateway
     runtime: python
-    buildCommand: python3 -m pip install --no-cache-dir ".[openai]"
-    startCommand: python3 -m app web --host 0.0.0.0 --port "$PORT" --no-browser
+    buildCommand: python3 -m pip install --no-cache-dir .
+    startCommand: python3 -m app tracking-gateway --host 0.0.0.0 --port "$PORT"
     healthCheckPath: /healthz
+    disk:
+      name: tracking-gateway-data
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
-      # Match the Python version used for the verified deployment build.
       - key: PYTHON_VERSION
         value: "3.14.3"
-      - key: AI_PROVIDER
-        value: none
-      - key: LIVE_SEND
-        value: "false"
-      - key: EMAIL_PROVIDER
-        value: fake
-      - key: NOTIFICATION_PROVIDER
-        value: fake
-      - key: TEST_ONLY_MODE
-        value: "false"
-      - key: FEISHU_TEST_ONLY_MODE
-        value: "false"
+      - key: TRACKING_GATEWAY_DATABASE_PATH
+        value: /var/data/tracking-gateway.sqlite3
+      # This declaration is only valid because this manifest attaches the
+      # persistent disk above. Production readiness otherwise fails closed.
+      - key: TRACKING_GATEWAY_PERSISTENCE_READY
+        value: "true"
+      - key: TRACKING_GATEWAY_API_KEY
+        generateValue: true

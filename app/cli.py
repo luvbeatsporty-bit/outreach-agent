@@ -13,6 +13,7 @@ from .factory import create_engine
 from .integrations.email import SMTPTestEmailProvider
 from .integrations.inbox import IMAPTestInboxProvider
 from .tracking_server import serve_tracking
+from .tracking_gateway import serve_tracking_gateway
 from .web import serve_web
 from .importer import load_research
 from .models import CampaignConfig, InboundMessage
@@ -30,13 +31,13 @@ def _json(value: Any) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="python -m app", description="Reusable AI Sales Outreach Agent (Phase 3 local Web App, test-only integrations)")
+    p = argparse.ArgumentParser(prog="python -m app", description="Reusable AI Sales Outreach Agent (local Production Pilot with fail-closed safety)")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("setup", help="initialize SQLite and show local safe environment")
-    sub.add_parser("validate", help="validate settings and hard live-send block")
+    sub.add_parser("validate", help="validate local settings and Production Pilot defaults")
     sub.add_parser("demo-e2e", help="run a complete local Fake Provider E2E demo")
     sub.add_parser("demo-ai-research", help="run OpenAI web research through draft preview only; never sends")
-    web = sub.add_parser("web", help="start the local browser dashboard (test-only)")
+    web = sub.add_parser("web", help="start the local browser dashboard and background reply monitor")
     web.add_argument("--host", default="127.0.0.1")
     web.add_argument("--port", default=8787, type=int)
     web.add_argument("--no-browser", action="store_true")
@@ -47,7 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
     t = sub.add_parser("template-create"); t.add_argument("name"); t.add_argument("subject"); t.add_argument("body"); t.add_argument("--mode", default="user_template")
 
     # Compatibility commands from Phase 1.
-    c = sub.add_parser("campaign-create"); c.add_argument("config", type=Path); c.add_argument("--live-send", action="store_true", help="accepted for compatibility but always ignored in Phase 2A")
+    c = sub.add_parser("campaign-create"); c.add_argument("config", type=Path); c.add_argument("--live-send", action="store_true", help="accepted for compatibility but never authorizes Production sending")
     for name in ("discover", "research", "contacts", "generate", "preview", "send-test", "approve", "start", "status", "analytics", "followups-create", "followups-run"):
         x = sub.add_parser(f"campaign-{name}"); x.add_argument("campaign_id")
 
@@ -55,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     campaign_sub = campaign.add_subparsers(dest="campaign_command", required=True)
     create = campaign_sub.add_parser("create", help="start interactive Campaign wizard or create from JSON")
     create.add_argument("--config", type=Path, help="non-interactive JSON CampaignConfig")
-    create.add_argument("--live-send", action="store_true", help="ignored: real live send is hard-blocked in Phase 2A")
+    create.add_argument("--live-send", action="store_true", help="ignored: Production sending is manual-only in the local Web App")
     imp = campaign_sub.add_parser("import-research", help="import CSV/XLSX existing research and optionally selectively enrich missing fields")
     imp.add_argument("campaign_id")
     imp.add_argument("file", type=Path)
@@ -90,6 +91,9 @@ def build_parser() -> argparse.ArgumentParser:
     tracking = sub.add_parser("tracking", help="run local tracking redirect")
     tracking_sub = tracking.add_subparsers(dest="tracking_command", required=True)
     ts = tracking_sub.add_parser("serve"); ts.add_argument("--host", default="127.0.0.1"); ts.add_argument("--port", type=int, default=8080)
+    gateway = sub.add_parser("tracking-gateway", help="run the minimal public tracking redirect gateway")
+    gateway.add_argument("--host", default="0.0.0.0"); gateway.add_argument("--port", type=int, default=int(os.getenv("PORT", "8080")))
+    gateway.add_argument("--database-path", default=os.getenv("TRACKING_GATEWAY_DATABASE_PATH", "data/tracking-gateway.db"))
     return p
 
 
@@ -123,7 +127,7 @@ def _demo_ai_research(db: Database) -> dict[str, Any]:
         "contacts": contacts,
         "drafts": engine.preview(campaign_id),
         "usage": usage,
-        "safety": {"stopped_after": "draft_preview", "send_test_called": False, "approve_called": False, "start_called": False, "notifications_called": False, "followups_called": False, "real_live_send": "hard blocked"},
+        "safety": {"stopped_after": "draft_preview", "send_test_called": False, "approve_called": False, "start_called": False, "notifications_called": False, "followups_called": False, "production_send": "not attempted; manual Web UI confirmation is required"},
     }
 
 
@@ -139,10 +143,10 @@ def main(argv: list[str] | None = None) -> int:
         settings = ProviderSettings.from_env()
         settings.validate()
         if args.command == "setup":
-            _json({"ok": True, **db.health(), "ai_provider": settings.provider_mode, "ai_research_available": settings.openai_available, "phase": "2B", "real_customer_live_send": "hard blocked"})
+            _json({"ok": True, **db.health(), "ai_provider": settings.provider_mode, "ai_research_available": settings.openai_available, "production_pilot": "disabled by default; enable manually in the local Web App"})
             return 0
         if args.command == "validate":
-            _json({"ok": True, **db.health(), "ai_provider": settings.provider_mode, "openai_api_key_configured": bool(os.getenv("OPENAI_API_KEY")), "ai_research_available": settings.openai_available, "models": {"research": settings.research_model, "email": settings.email_model, "reply": settings.reply_model, "schema": settings.schema_model}, "email_provider": os.getenv("EMAIL_PROVIDER", "fake"), "email_credentials_configured": all(bool(os.getenv(x)) for x in ("SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD")), "imap_credentials_configured": all(bool(os.getenv(x)) for x in ("IMAP_HOST", "IMAP_USERNAME", "IMAP_PASSWORD")), "notification_provider": os.getenv("NOTIFICATION_PROVIDER", "fake"), "feishu_test_webhook_configured": bool(os.getenv("FEISHU_TEST_WEBHOOK_URL")), "real_customer_live_send": "hard blocked in Phase 2B even when LIVE_SEND=true"})
+            _json({"ok": True, **db.health(), "ai_provider": settings.provider_mode, "openai_api_key_configured": bool(os.getenv("OPENAI_API_KEY")), "ai_research_available": settings.openai_available, "models": {"research": settings.research_model, "email": settings.email_model, "reply": settings.reply_model, "schema": settings.schema_model}, "email_provider": os.getenv("EMAIL_PROVIDER", "fake"), "email_credentials_configured": all(bool(os.getenv(x)) for x in ("SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD")), "imap_credentials_configured": all(bool(os.getenv(x)) for x in ("IMAP_HOST", "IMAP_USERNAME", "IMAP_PASSWORD")), "notification_provider": os.getenv("NOTIFICATION_PROVIDER", "fake"), "feishu_test_webhook_configured": bool(os.getenv("FEISHU_TEST_WEBHOOK_URL")), "production_pilot": "manual Web UI enablement, campaign approval, recipient review, tracking readiness, and confirmation are required; LIVE_SEND does not authorize sending"})
             return 0
         if args.command == "demo-e2e":
             _json(run_fake_e2e(db)); return 0
@@ -160,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "campaign-create":
             config = CampaignConfig.from_dict(json.loads(args.config.read_text(encoding="utf-8")))
             campaign_id = engine.create_campaign(config, live_send=False)
-            _json({"campaign_id": campaign_id, "live_send_requested": args.live_send, "live_send": False, "warning": "Real live send is hard-blocked in Phase 2A."})
+            _json({"campaign_id": campaign_id, "live_send_requested": args.live_send, "live_send": False, "warning": "--live-send never authorizes Production delivery. Use the manually confirmed Production Pilot in the local Web App."})
             return 0
         if args.command == "campaign":
             if args.campaign_command == "create":
@@ -178,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
                     except Exception as exc:
                         # Saving the campaign is valuable even when a no-AI enrich request is unavailable.
                         imported = {"ok": False, "saved_campaign": True, "error": str(exc), "next": "Use campaign import-research upload-only or configure an AI Provider for enrichment."}
-                _json({"campaign_id": campaign_id, "import": imported, "live_send_requested": args.live_send, "live_send": False, "warning": "Customer/lead sending remains hard-blocked; only constrained test send may use a configured provider."})
+                _json({"campaign_id": campaign_id, "import": imported, "live_send_requested": args.live_send, "live_send": False, "warning": "This compatibility CLI command cannot send Production email. Use the manually confirmed Production Pilot in the local Web App."})
                 return 0
             if args.campaign_command == "import-research":
                 _, proposal = load_research(args.file)
@@ -215,6 +219,8 @@ def main(argv: list[str] | None = None) -> int:
             _json(engine.monitor_inbox(args.campaign_id, IMAPTestInboxProvider())); return 0
         if args.command == "tracking":
             serve_tracking(str(db.path), args.host, args.port); return 0
+        if args.command == "tracking-gateway":
+            serve_tracking_gateway(args.host, args.port, database_path=args.database_path); return 0
         method_map = {"campaign-discover": "discover", "campaign-research": "research_campaign", "campaign-contacts": "research_contacts", "campaign-generate": "generate", "campaign-preview": "preview", "campaign-send-test": "send_test", "campaign-approve": "approve", "campaign-start": "start", "campaign-status": "status", "campaign-analytics": "analytics", "campaign-followups-create": "create_followups", "campaign-followups-run": "run_followups"}
         if args.command.startswith("campaign-"):
             result = getattr(engine, method_map[args.command])(args.campaign_id)

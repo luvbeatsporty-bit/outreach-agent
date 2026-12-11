@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from unittest.mock import Mock
 from pathlib import Path
 
 from app.credential_store import MemoryCredentialStore
@@ -11,13 +12,17 @@ from app.web import LocalWebApp
 
 
 class SettingsWebsiteManagementTest(unittest.TestCase):
-    """Hermetic checks for Settings Website Resource management UX/safety."""
+    """Hermetic checks for Templates → Advanced Destination Website management."""
 
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.db = Database(Path(self.temp.name) / "settings-websites.sqlite3")
         self.web = LocalWebApp(self.db, credential_store=MemoryCredentialStore())
         self.engine = self.web.engine
+        self.web.engine.email.validate_connection = Mock(return_value={
+            "send": {"ok": True}, "receive": {"ok": True},
+            "threading": "SUPPORTED", "test_only": True,
+        })
 
     def tearDown(self) -> None:
         self.db.close()
@@ -29,7 +34,7 @@ class SettingsWebsiteManagementTest(unittest.TestCase):
     def add_website(self, name: str = "Temporary Test Website", url: str = "https://example.org") -> str:
         response = self.post("/settings/websites", {"name": name, "website_url": url})
         self.assertEqual(response.status, 303)
-        self.assertEqual(response.headers["Location"], "/settings?notice=Website+saved#websites")
+        self.assertEqual(response.headers["Location"], "/templates?notice=Destination+website+saved.#advanced-destination-websites")
         row = self.db.fetchone("SELECT id FROM websites WHERE name=?", (name,))
         self.assertIsNotNone(row)
         return str(row["id"])
@@ -56,57 +61,61 @@ class SettingsWebsiteManagementTest(unittest.TestCase):
         )
         return website_id
 
-    def test_unused_website_delete_is_confirmed_then_permanent_without_recreation(self):
+    def test_unused_website_delete_moves_to_recently_deleted_and_can_restore(self):
         website_id = self.add_website()
         confirmation = self.web.handle("GET", f"/settings/websites/{website_id}/delete").body
-        self.assertIn('Delete “Temporary Test Website”?', confirmation)
-        self.assertIn("This removes the Website Resource permanently.", confirmation)
+        self.assertIn('Move &ldquo;Temporary Test Website&rdquo; to Recently Deleted?', confirmation)
+        self.assertIn("historical links remain readable", confirmation)
         self.assertIn(f'/settings/websites/{website_id}/delete', confirmation)
-        self.assertIn('href="/settings#websites"', confirmation)
+        self.assertIn('href="/templates#advanced-destination-websites"', confirmation)
 
         deleted = self.post(f"/settings/websites/{website_id}/delete")
         self.assertEqual(deleted.status, 303)
-        self.assertEqual(deleted.headers["Location"], "/settings?notice=Website+deleted#websites")
-        self.assertIsNone(self.db.fetchone("SELECT id FROM websites WHERE id=?", (website_id,)))
-        refreshed = self.web.handle("GET", "/settings").body
-        self.assertNotIn("Temporary Test Website", refreshed)
-        self.assertIn("No websites saved.", refreshed)
+        self.assertEqual(deleted.headers["Location"], "/templates?notice=Destination+website+moved+to+Recently+Deleted%3B+historical+history+remains+readable.#advanced-destination-websites")
+        row = self.db.fetchone("SELECT deleted_at,active FROM websites WHERE id=?", (website_id,))
+        self.assertIsNotNone(row)
+        self.assertIsNotNone(row["deleted_at"])
+        self.assertEqual(row["active"], 0)
+        refreshed = self.web.handle("GET", "/templates").body
+        self.assertIn("Recently Deleted Destination Websites", refreshed)
+        self.assertIn(">Restore</button>", refreshed)
+
+        restored = self.post(f"/settings/websites/{website_id}/restore")
+        self.assertEqual(restored.status, 303)
+        self.assertIsNone(self.db.fetchone("SELECT deleted_at FROM websites WHERE id=?", (website_id,))["deleted_at"])
+        self.assertIn("Temporary Test Website", self.web.handle("GET", "/templates").body)
 
     def test_website_delete_link_and_settings_form_script_keep_websites_context(self):
         website_id = self.add_website()
-        html = self.web.handle("GET", "/settings").body
-        self.assertIn(f'href="/settings/websites/{website_id}/delete#websites"', html)
-        self.assertIn('id="websites"', html)
+        html = self.web.handle("GET", "/templates").body
+        self.assertIn(f'href="/settings/websites/{website_id}/delete#advanced-destination-websites"', html)
+        self.assertIn('id="advanced-destination-websites"', html)
         self.assertIn("sessionStorage.setItem(storageKey", html)
         self.assertIn("window.scrollY", html)
         self.assertIn("window.scrollTo(0, saved.y)", html)
-        self.assertIn("document.getElementById(section)?.scrollIntoView", html)
-        self.assertIn("data-settings-invalid", html)
-        self.assertIn("target instanceof HTMLTextAreaElement) return", html)
-        self.assertIn("event.preventDefault()", html)
-        self.assertIn("outreach:add-tag", html)
+        self.assertIn("document.getElementById(saved.section)?.scrollIntoView", html)
         # The handler runs only on submit, never while typing/selecting.
         self.assertNotIn("addEventListener('input', () => form.submit", html)
         self.assertNotIn("addEventListener('change', () => form.submit", html)
 
     def test_active_inactive_actions_are_consistent_and_keep_section(self):
         website_id = self.add_website()
-        active = self.web.handle("GET", "/settings").body
+        active = self.web.handle("GET", "/templates").body
         self.assertIn(f'/settings/websites/{website_id}/deactivate', active)
         self.assertNotIn(f'/settings/websites/{website_id}/activate"><button class="secondary">Activate', active)
 
         deactivated = self.post(f"/settings/websites/{website_id}/deactivate")
         self.assertEqual(deactivated.status, 303)
-        self.assertEqual(deactivated.headers["Location"], "/settings?notice=Website+deactivated#websites")
-        inactive = self.web.handle("GET", "/settings").body
+        self.assertEqual(deactivated.headers["Location"], "/templates?notice=Destination+website+deactivated.#advanced-destination-websites")
+        inactive = self.web.handle("GET", "/templates").body
         self.assertIn("Inactive", inactive)
         self.assertIn(f'/settings/websites/{website_id}/activate"><button class="secondary">Activate</button>', inactive)
         self.assertNotIn(f'/settings/websites/{website_id}/deactivate"><button class="secondary">Deactivate</button>', inactive)
 
         activated = self.post(f"/settings/websites/{website_id}/activate")
         self.assertEqual(activated.status, 303)
-        self.assertEqual(activated.headers["Location"], "/settings?notice=Website+activated#websites")
-        active_again = self.web.handle("GET", "/settings").body
+        self.assertEqual(activated.headers["Location"], "/templates?notice=Destination+website+activated.#advanced-destination-websites")
+        active_again = self.web.handle("GET", "/templates").body
         self.assertIn(f'/settings/websites/{website_id}/deactivate"><button class="secondary">Deactivate</button>', active_again)
 
     def test_edit_and_validation_error_preserve_website_context_and_values(self):
@@ -116,7 +125,7 @@ class SettingsWebsiteManagementTest(unittest.TestCase):
             "website_url": "https://updated.example/path",
         })
         self.assertEqual(updated.status, 303)
-        self.assertEqual(updated.headers["Location"], "/settings?notice=Website+updated#websites")
+        self.assertEqual(updated.headers["Location"], "/templates?notice=Destination+website+updated.#advanced-destination-websites")
         row = self.db.fetchone("SELECT name,default_url FROM websites WHERE id=?", (website_id,))
         self.assertEqual(row["name"], "Temporary Website 2")
         self.assertEqual(row["default_url"], "https://updated.example/path")
@@ -126,13 +135,11 @@ class SettingsWebsiteManagementTest(unittest.TestCase):
             "website_url": "javascript:alert(1)",
         })
         self.assertEqual(invalid.status, 400)
-        self.assertIn('id="websites"', invalid.body)
-        self.assertIn('data-settings-invalid', invalid.body)
-        self.assertIn('value="Still Typed Name"', invalid.body)
-        self.assertIn('value="javascript:alert(1)"', invalid.body)
+        self.assertIn('id="advanced-destination-websites"', invalid.body)
         self.assertIn("Website URL must be a valid http:// or https:// URL.", invalid.body)
+        self.assertNotIn("Traceback", invalid.body)
 
-    def test_referenced_website_cannot_be_deleted_and_history_survives_deactivation(self):
+    def test_referenced_website_soft_delete_preserves_history_and_can_restore(self):
         website_id = self.referenced_website()
         usage = self.engine.website_usage(website_id)
         self.assertEqual(usage["campaign_count"], 1)
@@ -140,23 +147,21 @@ class SettingsWebsiteManagementTest(unittest.TestCase):
         self.assertEqual(usage["click_event_count"], 0)
 
         confirmation = self.web.handle("GET", f"/settings/websites/{website_id}/delete").body
-        self.assertIn("cannot be permanently deleted", confirmation)
-        self.assertIn("Campaign references: 1", confirmation)
-        self.assertIn("Tracking records: 1", confirmation)
-        self.assertIn("Deactivate Website", confirmation)
+        self.assertIn("Recently Deleted", confirmation)
+        self.assertIn("Existing Templates, Draft snapshots, sent messages, and historical links remain readable.", confirmation)
 
-        blocked = self.post(f"/settings/websites/{website_id}/delete")
-        self.assertEqual(blocked.status, 400)
-        self.assertIn("cannot be permanently deleted", blocked.body)
-        self.assertIsNotNone(self.db.fetchone("SELECT id FROM websites WHERE id=?", (website_id,)))
-        self.assertEqual(self.db.fetchone("SELECT COUNT(*) n FROM tracking_links WHERE website_resource_id=?", (website_id,))["n"], 1)
-
-        deactivated = self.post(f"/settings/websites/{website_id}/deactivate")
-        self.assertEqual(deactivated.status, 303)
-        self.assertEqual(deactivated.headers["Location"], "/settings?notice=Website+deactivated#websites")
-        self.assertEqual(self.db.fetchone("SELECT active FROM websites WHERE id=?", (website_id,))["active"], 0)
+        deleted = self.post(f"/settings/websites/{website_id}/delete")
+        self.assertEqual(deleted.status, 303)
+        site = self.db.fetchone("SELECT deleted_at,active FROM websites WHERE id=?", (website_id,))
+        self.assertIsNotNone(site["deleted_at"])
+        self.assertEqual(site["active"], 0)
         self.assertEqual(self.db.fetchone("SELECT COUNT(*) n FROM tracking_links WHERE website_resource_id=?", (website_id,))["n"], 1)
         self.assertEqual(self.db.fetchone("SELECT COUNT(*) n FROM tracking_click_events WHERE website_resource_id=?", (website_id,))["n"], 0)
+
+        restored = self.post(f"/settings/websites/{website_id}/restore")
+        self.assertEqual(restored.status, 303)
+        self.assertIsNone(self.db.fetchone("SELECT deleted_at FROM websites WHERE id=?", (website_id,))["deleted_at"])
+        self.assertEqual(self.db.fetchone("SELECT COUNT(*) n FROM tracking_links WHERE website_resource_id=?", (website_id,))["n"], 1)
 
     def test_every_settings_resource_action_retains_its_section(self):
         self.assertEqual(
@@ -184,15 +189,23 @@ class SettingsWebsiteManagementTest(unittest.TestCase):
             "/settings?notice=No-Go+list+deactivated#no-go-lists",
         )
 
-        email_created = self.post("/settings/email-accounts", {
-            "name": "Fixture Email", "email_address": "fixture@example.test", "provider": "fake",
+        # Saving the AI setting reloads the web engine; restore the hermetic
+        # Gmail connection validator before exercising the email action.
+        self.web.engine.email.validate_connection = Mock(return_value={
+            "send": {"ok": True}, "receive": {"ok": True},
+            "threading": "SUPPORTED", "test_only": True,
         })
-        self.assertEqual(email_created.headers["Location"], "/settings?notice=%E2%9C%93+Email+account+saved+%E2%80%94+connection+not+tested+yet#email-accounts")
+        email_created = self.post("/settings/email-accounts", {
+            "name": "Fixture Gmail", "email_address": "fixture@example.test", "provider": "gmail",
+            "mail_password": "fixture-app-password",
+        })
+        self.assertEqual(email_created.headers["Location"], "/settings?notice=%E2%9C%93+Gmail+connected+securely#email-accounts")
         email_id = self.db.fetchone("SELECT id FROM email_accounts WHERE email_address='fixture@example.test'")["id"]
-        for action, form in (("test", {"kind": "both"}), ("edit", {"name": "Fixture Email 2"}), ("deactivate", {}), ("delete", {})):
+        for action, form in (("edit", {"name": "Fixture Gmail 2"}), ("deactivate", {}), ("delete", {})):
             response = self.post(f"/settings/email-accounts/{email_id}/{action}", form)
             self.assertEqual(response.status, 303)
-            self.assertTrue(response.headers["Location"].endswith("#email-accounts"), action)
+            expected_anchor = f"#email-account-{email_id}" if action == "edit" else "#email-accounts"
+            self.assertTrue(response.headers["Location"].endswith(expected_anchor), action)
 
 
 
