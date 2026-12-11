@@ -8,10 +8,15 @@ from xml.etree import ElementTree as ET
 
 
 CANONICAL_COLUMNS: dict[str, tuple[str, ...]] = {
-    "company_name": ("company", "company name", "business name", "organization", "organisation", "venue", "facility name"),
-    "official_website": ("website", "url", "company site", "company website", "official website", "web site"),
+    "company_name": ("company", "company name", "business name", "organization", "organisation", "venue", "facility name", "golf club", "golf course"),
+    "official_website": ("website", "url", "company site", "company website", "official website", "web site", "domain"),
     "country": ("country", "nation"),
     "admin_level_1": ("state", "province", "region", "state/province", "state / province / region"),
+    # A number of spreadsheets combine a verified administrative region and a
+    # human locality detail in one column (for example, ``Greater London /
+    # Westminster``).  Keep it distinct from either single hierarchy level so
+    # workflow validation can resolve the verified parent without guessing.
+    "combined_location": ("region / city", "region city", "location"),
     "city": ("city", "locality", "town"),
     "country_code": ("country code", "iso country code", "iso2", "iso 2"),
     "admin_level_1_code": ("admin level 1 code", "state code", "province code", "region code"),
@@ -21,6 +26,16 @@ CANONICAL_COLUMNS: dict[str, tuple[str, ...]] = {
     "contact_name": ("contact", "contact name", "name", "decision maker"),
     "contact_role": ("contact role", "title", "role", "job title", "position"),
     "business_email": ("email", "business email", "email address", "contact email"),
+    # Optional evidence/context columns are mapped so callers can preserve
+    # them in the existing research observation/custom-field architecture.
+    "contact_first_name": ("first name", "contact first name"),
+    "source_url": ("source", "source url", "evidence url", "source link"),
+    "notes": ("notes", "note"),
+    "customer_type": ("customer type", "customer segment", "business type"),
+    "linkedin_contact_page": ("linkedin contact page", "linkedin", "contact page"),
+    "research_evidence": ("research evidence", "evidence"),
+    "source_title": ("source title", "source name"),
+    "qualification_notes": ("qualification notes", "qualification note"),
 }
 
 
@@ -33,8 +48,9 @@ def propose_column_mapping(headers: list[str]) -> dict[str, str]:
     mapping: dict[str, str] = {}
     for canonical, aliases in CANONICAL_COLUMNS.items():
         for alias in aliases:
-            if alias in normalized:
-                mapping[canonical] = normalized[alias]
+            normalized_alias = normalize_header(alias)
+            if normalized_alias in normalized:
+                mapping[canonical] = normalized[normalized_alias]
                 break
     return mapping
 

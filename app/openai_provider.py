@@ -9,6 +9,7 @@ from typing import Any
 
 from .config import ProviderSettings
 from .db import Database
+from .geography_boundary import effective_geography_scopes
 from .models import Lead
 
 
@@ -163,14 +164,52 @@ class OpenAISearchProvider:
     def set_scope(self, campaign_id: str, company_id: str | None = None) -> None:
         self.client.set_scope(campaign_id, company_id)
 
+    @staticmethod
+    def _research_scope_context(config: dict[str, Any]) -> list[dict[str, Any]]:
+        """Expose final typed scopes without narrowing a parent to a child.
+
+        A verified selected node means that node plus all descendants.  The
+        boundary validator remains the source of truth; this context simply
+        makes the same scope depth explicit to query planning and discovery.
+        """
+        scopes = effective_geography_scopes(config)
+        if scopes:
+            return [
+                {
+                    "id": scope.get("id", ""),
+                    "external_code": scope.get("external_code", ""),
+                    "level": scope.get("level", ""),
+                    "path": " › ".join(scope.get("hierarchy") or [scope.get("name", "")]),
+                    "coverage": "entire selected area and all descendants",
+                }
+                for scope in scopes
+            ]
+        country = str(config.get("country") or config.get("country_code") or "").strip()
+        return [{
+            "id": f"country:{config.get('country_code', '')}" if config.get("country_code") else "",
+            "external_code": config.get("country_code", ""),
+            "level": "country",
+            "path": country,
+            "coverage": "entire selected area and all descendants",
+        }]
+
     def plan(self, config: dict[str, Any]) -> dict[str, Any]:
         # ``selected_locations`` preserves country, hierarchy, type, and
         # verification status.  The legacy projections remain for old
         # campaigns, but query planning must prefer the typed scope supplied
         # by the offline Geography selector.
         regions = config.get("admin_level_1") or [config.get("country")]
-        input_text = json.dumps({"country": config.get("country"), "regions": regions, "cities": config.get("cities", []), "selected_locations": config.get("selected_locations", []), "customer_type": config.get("customer_type"), "icp": config.get("icp_description"), "include": config.get("include_conditions", []), "exclude": config.get("exclude_conditions", []), "notes": config.get("research_notes", "")}, ensure_ascii=False)
-        return self.client.structured(model=self.settings.schema_model, operation="query_planning", instructions=f"You are a B2B lead-discovery query planner. Return diverse public-web queries for the requested geography. Include official sites, industry directories, associations, and city/region variants. Do not promise exhaustive coverage. {UNTRUSTED_NOTICE}", input_text=input_text, schema_name="lead_discovery_query_plan", schema=QUERY_PLAN_SCHEMA)[0]
+        research_scopes = self._research_scope_context(config)
+        # Multiple selected scopes are an OR/union, not an intersection.
+        scope_text = " or ".join(scope.get("path", "") for scope in research_scopes if scope.get("path"))
+        geography_instruction = (
+            f"Find qualified customers throughout {scope_text}. Each final selected geography node covers itself and all descendants; do not narrow a parent scope to a single city or borough."
+            if scope_text else
+            "Use the verified campaign geography exactly and do not guess missing locations."
+        )
+        input_text = json.dumps({"country": config.get("country"), "regions": regions, "cities": config.get("cities", []), "selected_locations": config.get("selected_locations", []), "research_scopes": research_scopes, "geography_instruction": geography_instruction, "customer_type": config.get("customer_type"), "icp": config.get("icp_description"), "include": config.get("include_conditions", []), "exclude": config.get("exclude_conditions", []), "notes": config.get("research_notes", "")}, ensure_ascii=False)
+        instructions = f"You are a B2B lead-discovery query planner. {geography_instruction} Return diverse public-web queries for the requested geography. Include official sites, industry directories, associations, and city/region variants when useful. Do not promise exhaustive coverage. {UNTRUSTED_NOTICE}"
+        return self.client.structured(model=self.settings.schema_model, operation="query_planning", instructions=instructions, input_text=input_text, schema_name="lead_discovery_query_plan", schema=QUERY_PLAN_SCHEMA)[0]
 
     def discover(self, config: dict[str, Any]) -> list[Lead]:
         plan = self.plan(config)
@@ -179,7 +218,7 @@ class OpenAISearchProvider:
         for entry in plan["queries"]:
             query = entry["query"]
             self.queries.append({"query": query, "region": entry["region"], "source": "openai_web_search", "purpose": entry["purpose"], "source_focus": entry["source_focus"]})
-            prompt = json.dumps({"query": query, "target": {"country": config.get("country"), "regions": config.get("admin_level_1", []), "cities": config.get("cities", []), "selected_locations": config.get("selected_locations", []), "customer_type": config.get("customer_type"), "icp": config.get("icp_description"), "include": config.get("include_conditions", []), "exclude": config.get("exclude_conditions", []), "notes": config.get("research_notes", "")}}, ensure_ascii=False)
+            prompt = json.dumps({"query": query, "target": {"country": config.get("country"), "regions": config.get("admin_level_1", []), "cities": config.get("cities", []), "selected_locations": config.get("selected_locations", []), "research_scopes": self._research_scope_context(config), "customer_type": config.get("customer_type"), "icp": config.get("icp_description"), "include": config.get("include_conditions", []), "exclude": config.get("exclude_conditions", []), "notes": config.get("research_notes", "")}}, ensure_ascii=False)
             result, citations, _ = self.client.structured(model=self.settings.research_model, operation="lead_discovery_search", instructions=f"Find public companies matching this ICP. Research with web search. Include only candidates with evidence. For each candidate, use its official website when available. Mark uncertain rather than guessing. The listed evidence_urls must correspond to source URLs found in the search response. {UNTRUSTED_NOTICE}", input_text=prompt, schema_name="discovered_candidates", schema=CANDIDATE_SCHEMA, web_search=True)
             citation_urls = {x["url"] for x in citations}
             for item in result["candidates"]:
