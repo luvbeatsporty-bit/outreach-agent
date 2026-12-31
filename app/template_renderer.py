@@ -1,11 +1,12 @@
+"""Stage 2C / AUD-P2-06: single-pass template rendering (no double expansion)."""
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 from typing import Any
 
-_MUSTACHE = re.compile(r"{{\s*([A-Za-z_][A-Za-z0-9_]*)\s*}}")
-_LEGACY = re.compile(r"{([A-Za-z_][A-Za-z0-9_]*)}")
+# One scanner covers both {{var}} and {var}; replaced values are never rescanned.
+_PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}|\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 @dataclass(frozen=True)
@@ -23,22 +24,20 @@ def normalize_variable_name(name: str) -> str:
 
 
 def render_template(template: str, values: dict[str, Any]) -> RenderResult:
-    """Render only explicit scalar variables and retain a deterministic missing list.
+    """Render explicit scalar variables in a single pass.
 
-    Both Phase 1 `{company_name}` and documented `{{company_name}}` syntax are
-    accepted. Missing values are never emitted as unrendered placeholders.
+    Values containing braces (e.g. ``{first_name}``) are emitted verbatim and
+    never interpreted as further placeholders.
     """
     normalized = {normalize_variable_name(key): value for key, value in values.items()}
     missing: set[str] = set()
 
     def replace(match: re.Match[str]) -> str:
-        name = normalize_variable_name(match.group(1))
+        name = normalize_variable_name(match.group(1) or match.group(2) or "")
         value = normalized.get(name)
         if value is None or str(value).strip() == "":
             missing.add(name)
             return ""
         return str(value)
 
-    rendered = _MUSTACHE.sub(replace, template)
-    rendered = _LEGACY.sub(replace, rendered)
-    return RenderResult(text=rendered, missing=sorted(missing))
+    return RenderResult(text=_PLACEHOLDER.sub(replace, template), missing=sorted(missing))

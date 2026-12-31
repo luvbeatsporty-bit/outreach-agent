@@ -1,0 +1,64 @@
+# Stage 2A / AUD-P0-01: never ship secrets, customer data, or local state in image layers.
+.env
+.env.*
+!.env.example
+
+# Version control and local editor / OS metadata
+.git
+.gitignore
+.github
+.DS_Store
+*.swp
+*.swo
+.idea
+.vscode
+
+# Databases and customer data
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+data/*
+!data/campaign.config.example.json
+outputs/
+output/
+tmp/
+temp/
+*.csv
+*.xlsx
+*.xls
+*.jsonl
+!data/campaign.config.example.json
+
+# Python / Node caches and build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+node_modules/
+dist/
+build/
+
+# Audit reports and local backups (may contain operational details)
+OUTREACH_AGENT_STAGE*_REPORT.md
+.workbuddy/
+*.log
+*.bak
+*.tar
+*.tar.gz
+*.zip
+*.key
+*.pem
+*.db.backup
+credentials*
+secrets*
+
+# Docker files themselves are not needed inside the image
+Dockerfile
+.dockerignore
+docker-compose.yml

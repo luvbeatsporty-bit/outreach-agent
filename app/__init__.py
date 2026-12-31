@@ -1,3 +1,4 @@
-"""Reusable AI Sales Outreach Agent (Phase 3: intelligence only)."""
+"""Outreach Agent: autonomous AI Agent kernel with reliable campaign operations."""
 
-__version__ = "0.4.0"
+VERSION = "1.0.0"
+PROJECT_STAGE = "Autonomous Agent Release"

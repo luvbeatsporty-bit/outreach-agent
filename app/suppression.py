@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import re
-from typing import Iterable
-
 from .db import Database, utc_now
 
 
@@ -61,10 +59,3 @@ class SuppressionService:
         if row:
             return True, f"campaign:{row['entry_type']}:{row['reason'] or 'no-go'}"
         return False, None
-
-    def import_entries(self, scope: str, entries: Iterable[tuple[str, str, str]]) -> int:
-        count = 0
-        for entry_type, value, reason in entries:
-            self.add(scope, entry_type, value, reason)
-            count += 1
-        return count

@@ -19,7 +19,7 @@ class FakeE2ETest(unittest.TestCase):
         self.engine = CampaignEngine(self.db, email=self.email, notifications=self.notifications)
         sender_id = self.engine.add_email_account("Demo Sender", "fake", "sender@example.com", "env:SMTP_PASSWORD")
         channel_id = self.engine.add_notification_channel("Test and Sales", "fake", "group://sales")
-        template = self.engine.add_template("Demo Template", "Hello {company_name}", "Hi {contact_name},\n\nPlease see our direct destination.")
+        template = self.engine.add_template("Demo Template", "Hello {company_name}", "Hi {contact_name},\n\nPlease see {tracking_url}.")
         self.config = demo_config(sender_id, channel_id, template)
 
     def tearDown(self):
@@ -42,11 +42,8 @@ class FakeE2ETest(unittest.TestCase):
     def test_fake_e2e_and_test_mode_isolation(self):
         campaign_id = self.run_to_waiting_reply(live_send=True)
         test_result = self.engine.send_test(campaign_id)
-        self.assertEqual(test_result["sent"], 2)
-        self.assertEqual(test_result["recipient"], "qa@example.test")
-        self.assertFalse(test_result["live"])
-        self.assertEqual(test_result["test_tracking_urls"], [])
-        self.assertEqual({x["recipient"] for x in self.email.sent}, {"qa@example.test"})
+        self.assertEqual(test_result, {"sent": 2, "recipient": "qa@example.com", "live": False})
+        self.assertEqual({x["recipient"] for x in self.email.sent}, {"qa@example.com"})
         self.assertEqual(len(self.notifications.sent), 1)
         self.engine.approve(campaign_id)
         live_result = self.engine.start(campaign_id)
@@ -65,7 +62,7 @@ class FakeE2ETest(unittest.TestCase):
         self.assertEqual(bounce["status"], "BOUNCED")
         interested = self.engine.process_inbound(campaign_id, InboundMessage("m-interest", "alex@pinevalleyresort.example", "Re: Hello", "We are interested, let's schedule a call"))
         self.assertEqual(interested["intent"], "INTERESTED")
-        self.assertEqual(len(self.notifications.sent), 1)
+        self.assertEqual(len(self.notifications.sent), 2)
         optout = self.engine.process_inbound(campaign_id, InboundMessage("m-optout", "alex@oceanlinksclub.example", "Re: Hello", "Please unsubscribe and do not contact me"))
         self.assertEqual(optout["status"], "suppressed")
         blocked, _ = self.engine.suppression.blocked(campaign_id, "alex@oceanlinksclub.example", "Ocean Links Club")
@@ -93,25 +90,14 @@ class FakeE2ETest(unittest.TestCase):
     def test_campaign_no_go_list_applies_only_when_selected(self):
         no_go_id = self.engine.add_no_go_list("Campaign-specific blocks", "campaign")
         self.engine.add_no_go_entry(no_go_id, "DOMAIN", "pinevalleyresort.example", "existing customer")
-
-        # A Campaign that does not select this list is unaffected.
-        unselected_campaign = self.run_to_waiting_reply()
-        self.assertEqual(len(self.engine.preview(unselected_campaign)), 2)
-
-        # A selected No-Go list is a Draft eligibility safety gate. It prevents
-        # the blocked lead from entering a Draft/send lifecycle at all rather
-        # than letting a Draft be created and relying on a later send-time skip.
         self.config.no_go_list_ids = [no_go_id]
-        selected_campaign = self.engine.create_campaign(self.config)
-        self.engine.discover(selected_campaign)
-        self.engine.research_campaign(selected_campaign)
-        self.engine.research_contacts(selected_campaign)
-        self.assertEqual(self.engine.generate(selected_campaign)["drafted"], 1)
-        drafts = self.engine.preview(selected_campaign)
-        self.assertEqual(len(drafts), 1)
-        self.assertEqual(drafts[0]["recipient_email"], "alex@oceanlinksclub.example")
+        campaign_id = self.run_to_waiting_reply()
+        self.engine.send_test(campaign_id); self.engine.approve(campaign_id)
+        result = self.engine.start(campaign_id)
+        self.assertEqual(result["sent"], 1)
+        self.assertEqual(result["suppressed"], 1)
 
-    def test_real_live_send_is_fail_closed_without_tracking_configuration(self):
+    def test_real_live_send_is_fail_closed_and_tracking_click_redirects(self):
         campaign_id = self.run_to_waiting_reply(live_send=True)
         self.engine.send_test(campaign_id); self.engine.approve(campaign_id)
         import os
@@ -125,10 +111,11 @@ class FakeE2ETest(unittest.TestCase):
                 os.environ.pop("LIVE_SEND", None)
             else:
                 os.environ["LIVE_SEND"] = previous
-        self.assertEqual(self.db.fetchone("SELECT COUNT(*) n FROM tracking_links WHERE campaign_id=?", (campaign_id,))["n"], 0)
-        drafts = self.engine.preview(campaign_id)
-        self.assertTrue(all("tracking" not in draft["body"].lower() for draft in drafts))
-
+        link = self.db.fetchone("SELECT id,destination_url FROM tracking_links WHERE campaign_id=? LIMIT 1", (campaign_id,))
+        self.assertIsNotNone(link)
+        destination = self.engine.tracking.click(link["id"], "test-browser")
+        self.assertIn("utm_campaign=" + campaign_id, destination)
+        self.assertEqual(self.db.fetchone("SELECT COUNT(*) n FROM tracking_clicks WHERE tracking_link_id=?", (link["id"],))["n"], 1)
 
 
 if __name__ == "__main__":

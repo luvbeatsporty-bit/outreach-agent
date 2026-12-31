@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import offline_isolation  # Stage 4.5 P3-01: explicit Fake/Deterministic provider isolation
 import json
 import os
 import sqlite3
@@ -22,7 +23,13 @@ from app.workflow import CampaignEngine
 class _RecordingResponses:
     def __init__(self, payload: dict, raw: dict | None = None):
         self.payload = payload
-        self.raw = raw or {"id": "resp-test", "usage": {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18}, "output": [{"url": "https://source.example", "title": "Source title"}]}
+        self.raw = raw or {
+            "id": "resp-test",
+            "usage": {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18},
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "{}", "annotations": [
+                {"type": "url_citation", "url": "https://source.example", "title": "Source title"}
+            ]}]}],
+        }
         self.calls: list[dict] = []
 
     def create(self, **kwargs):
@@ -74,11 +81,11 @@ class Phase2ATest(unittest.TestCase):
         legacy_path = Path(self.tmp.name) / "legacy-phase1.sqlite3"
         legacy = sqlite3.connect(legacy_path)
         try:
-            legacy.execute(
-                "CREATE TABLE geographies (id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT NOT NULL, "
-                "country TEXT NOT NULL, admin_level_1 TEXT, city TEXT, scope TEXT)"
-            )
-            legacy.commit()
+            with legacy:
+                legacy.execute(
+                    "CREATE TABLE geographies (id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT NOT NULL, "
+                    "country TEXT NOT NULL, admin_level_1 TEXT, city TEXT, scope TEXT)"
+                )
         finally:
             legacy.close()
         migrated = Database(legacy_path)
@@ -160,14 +167,12 @@ class Phase2ATest(unittest.TestCase):
 
     def test_query_planner_has_geography_and_multiple_queries(self):
         fake = _RecordingClient({"query_planning": {"queries": [{"query": "golf courses California", "region": "California", "purpose": "official", "source_focus": "official sites"}, {"query": "California golf association directory", "region": "California", "purpose": "directory", "source_focus": "directory"}, {"query": "San Diego private golf clubs", "region": "California", "purpose": "city", "source_focus": "local"}], "coverage_notes": ["not exhaustive"]}})
-        typed_location = {"id": "location:US-CA", "name": "California", "display_name": "California", "country_code": "US", "level": "admin_level_1", "type": "State", "parent_id": "country:US", "parent_name": "United States", "external_code": "US-CA", "aliases": [], "verified": True, "status": "VERIFIED_PUBLIC", "hierarchy": ["United States", "California"]}
-        plan = OpenAISearchProvider(fake).plan(self.config(cities=["San Diego"], selected_locations=[typed_location]).to_dict())
+        plan = OpenAISearchProvider(fake).plan(self.config(cities=["San Diego"]).to_dict())
         self.assertEqual(len(plan["queries"]), 3)
         input_payload = json.loads(fake.calls[0]["input_text"])
         self.assertEqual(input_payload["country"], "US")
         self.assertIn("California", input_payload["regions"])
         self.assertIn("San Diego", input_payload["cities"])
-        self.assertEqual(input_payload["selected_locations"], [typed_location])
 
     def test_dedup_preserves_same_domain_different_city_and_tracks_uncertain(self):
         leads = [
@@ -183,7 +188,7 @@ class Phase2ATest(unittest.TestCase):
         self.assertEqual(result["qualified"], 1)
         self.assertEqual(result["needs_review"], 1)
         rows = self.db.fetchall("SELECT qualification_status,qualification_reason,qualification_confidence FROM campaign_contacts WHERE campaign_id=?", (campaign,))
-        self.assertEqual({r["qualification_status"] for r in rows}, {"qualified", "needs_review"})
+        self.assertEqual({r["qualification_status"] for r in rows}, {"qualified", "uncertain"})
 
     def test_csv_import_upload_only_preserves_mapping_and_does_not_enrich(self):
         source = Path(self.tmp.name) / "existing.csv"

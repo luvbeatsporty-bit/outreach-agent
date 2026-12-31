@@ -1,86 +1,125 @@
+"""Stage 2A / AUD-P1-06: authoritative vendor JS reply gate bridge.
+
+This module contains NO Python regex rules. The single source of truth is
+``vendor/fjd-reply-monitor-feishu/scripts/fjd_reply_monitor_shared_rules.js``.
+Every invocation goes through one explicit Node.js subprocess protocol. Any
+failure (missing Node, missing rules file, timeout, invalid JSON, version
+mismatch) is fail-closed: ReplyRuleUnavailableError is raised, never silently
+downgraded to a local approximation.
+"""
 from __future__ import annotations
 
-import re
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
 from typing import Any
 
-# Compatibility semantics with the supplied
-# fjd-reply-monitor-feishu 2026-08-04.7-human-reply-register shared gate.
-VERSION = "2026-08-04.7-human-reply-register"
+from .errors import ConfigurationError, ProviderError, sanitize_message
 
-_OPT_OUT = re.compile(r"\b(unsubscribe|remove\s+(?:me|us)|stop\s+(?:emailing|contacting)|do\s+not\s+contact|don't\s+contact|please\s+cease|delete\s+(?:my|our)\s+(?:data|information)|this\s+is\s+spam|report\s+(?:this|you)\s+as\s+spam)\b", re.I)
-_BOUNCE = re.compile(r"\b(undeliverable|undelivered|delivery status notification|delivery failure|failure notice|mail delivery subsystem|returned mail|recipient address rejected|mailbox unavailable|mailbox full|user unknown|host not found|address not found|message blocked|mailer-daemon|postmaster|550|5\.1\.1|5\.4\.1)\b", re.I)
-_AUTO = re.compile(r"\b(automatic reply|auto[- ]?reply|autoresponder|out of office|\booo\b|vacation|annual leave|away from (?:the )?office|office closed|no access to (?:my )?email)\b", re.I)
-_SYSTEM = re.compile(r"\b(ticket|support portal|case number|request number|reference number|your request has been received|auto-generated|automated response|portal notification|security notification)\b", re.I)
-_MARKETING = re.compile(r"\b(newsletter|special offer|limited[- ]time offer|advertisement|advertising opportunity|book your stand|promote your business|buy our)\b", re.I)
+RULES_PATH = Path(__file__).resolve().parent.parent / "vendor" / "fjd-reply-monitor-feishu" / "scripts" / "fjd_reply_monitor_shared_rules.js"
+
+# Node bridge: reads one JSON object from stdin, returns one JSON object to stdout.
+_BRIDGE = """
+const fs = require('fs');
+const rules = require(process.argv[1]);
+let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', chunk => { input += chunk; });
+process.stdin.on('end', () => {
+  try {
+    const payload = JSON.parse(input);
+    const gate = rules.classifySharedGate(payload);
+    process.stdout.write(JSON.stringify({ ok: true, version: rules.VERSION, gate }));
+  } catch (error) {
+    process.stdout.write(JSON.stringify({ ok: false, error: String(error && error.message || error) }));
+    process.exitCode = 2;
+  }
+});
+"""
+
+
+class ReplyRuleUnavailableError(ProviderError):
+    code = "REPLY_RULE_UNAVAILABLE"
+    retryable = False
+
+
+def _timeout_seconds() -> float:
+    try:
+        value = float(os.getenv("OUTREACH_REPLY_RULES_TIMEOUT", "10"))
+    except ValueError:
+        value = 10.0
+    return max(1.0, min(30.0, value))
+
+
+def rule_version() -> str:
+    """Return the authoritative JS rule version (fail-closed)."""
+    payload = _call({"subject": "", "fromEmail": "", "replyText": ""})
+    return str(payload["version"])
+
+
+VERSION = "2026-08-04.7-human-reply-register"  # Documented baseline; runtime always verifies against JS.
+
+
+def _call(payload: dict[str, str]) -> dict[str, Any]:
+    if not RULES_PATH.is_file():
+        raise ReplyRuleUnavailableError(f"Authoritative reply rules file is missing: {RULES_PATH}")
+    node = shutil.which("node")
+    if not node:
+        raise ReplyRuleUnavailableError("Node.js runtime is required for authoritative reply rules; refusing to fall back to Python regex.")
+    try:
+        completed = subprocess.run(
+            [node, "-e", _BRIDGE, str(RULES_PATH)],
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            timeout=_timeout_seconds(),
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise ReplyRuleUnavailableError(f"Authoritative reply-rule invocation failed: {sanitize_message(exc)}") from exc
+    if completed.returncode != 0:
+        raise ReplyRuleUnavailableError(f"Authoritative reply-rule process exited with {completed.returncode}: {sanitize_message(completed.stderr or completed.stdout)}")
+    try:
+        decoded = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise ReplyRuleUnavailableError("Authoritative reply-rule process returned invalid JSON") from exc
+    if not isinstance(decoded, dict) or decoded.get("ok") is not True:
+        raise ReplyRuleUnavailableError(f"Authoritative reply-rule protocol error: {sanitize_message(decoded.get('error') if isinstance(decoded, dict) else decoded)}")
+    version = decoded.get("version")
+    gate = decoded.get("gate")
+    if not isinstance(version, str) or not version:
+        raise ReplyRuleUnavailableError("Authoritative reply-rule process did not report a rule version")
+    if gate is not None:
+        if not isinstance(gate, dict) or not isinstance(gate.get("result"), dict) or "kind" not in gate:
+            raise ReplyRuleUnavailableError("Authoritative reply-rule returned a malformed gate result")
+    return decoded
+
+
+def classify_gate(subject: str, from_email: str, reply_text: str, body_text: str = "") -> dict[str, Any] | None:
+    """Return the raw authoritative JS gate object (``{kind, result}``) or None."""
+    decoded = _call({
+        "subject": str(subject or ""),
+        "fromEmail": str(from_email or ""),
+        "replyText": str(reply_text or ""),
+        "bodyText": str(body_text or ""),
+    })
+    return decoded["gate"]
 
 
 def gate_message(subject: str, from_email: str, reply_text: str, body_text: str = "") -> dict[str, Any] | None:
-    reply = reply_text or body_text or ""
-    envelope = f"{subject}\n{from_email}\n{reply}"
-    if _OPT_OUT.search(reply):
-        return {"category": "explicit_opt_out_or_complaint", "kind": "suppression", "effective_reply": False, "should_forward": False, "next_action": "suppress"}
-    if _BOUNCE.search(envelope):
-        return {"category": "bounce_or_delivery_failure", "kind": "invalid", "effective_reply": False, "should_forward": False, "next_action": "log_only"}
-    if _AUTO.search(envelope):
-        return {"category": "automatic_reply_or_ooo", "kind": "invalid", "effective_reply": False, "should_forward": False, "next_action": "log_only"}
-    if _SYSTEM.search(envelope):
-        return {"category": "ticket_or_system_message", "kind": "invalid", "effective_reply": False, "should_forward": False, "next_action": "log_only"}
-    if _MARKETING.search(envelope):
-        return {"category": "unsolicited_marketing_or_advertising", "kind": "invalid", "effective_reply": False, "should_forward": False, "next_action": "log_only"}
-    return None
-
-# Ordinary-user reply outcomes.  These labels are deliberately independent of
-# transport/readiness details so mailbox diagnostics never masquerade as a
-# sales decision.
-REPLY_CATEGORIES = (
-    "INTERESTED",
-    "NOT_INTERESTED",
-    "UNSUBSCRIBE",
-    "FORWARDED_NEW_CONTACT",
-    "INVALID_MAILBOX",
-    "AUTO_REPLY",
-    "NEEDS_REVIEW",
-)
+    """Return the authoritative gate result flattened for CampaignEngine, or None."""
+    gate = classify_gate(subject, from_email, reply_text, body_text)
+    if gate is None:
+        return None
+    return {**gate["result"], "kind": gate["kind"], "version": VERSION}
 
 
-def canonical_reply_category(intent: str | None = None, *, gate: dict[str, Any] | None = None) -> str:
-    """Translate historical/provider reply labels into stable user outcomes.
-
-    Storage retains the original classifier intent separately in its audit
-    rationale; this function only provides the safe action category used by
-    Reply views, follow-up eligibility, and analytics.
-    """
-    if gate:
-        category = str(gate.get("category") or "")
-        if category == "explicit_opt_out_or_complaint":
-            return "UNSUBSCRIBE"
-        if category == "bounce_or_delivery_failure":
-            return "INVALID_MAILBOX"
-        if category in {"automatic_reply_or_ooo", "ticket_or_system_message", "unsolicited_marketing_or_advertising"}:
-            return "AUTO_REPLY"
-    value = str(intent or "").strip().upper()
-    return {
-        "INTERESTED": "INTERESTED",
-        "DO_NOT_CONTACT": "NOT_INTERESTED",
-        "NOT_INTERESTED": "NOT_INTERESTED",
-        "UNSUBSCRIBE": "UNSUBSCRIBE",
-        "REDIRECT_CONTACT": "FORWARDED_NEW_CONTACT",
-        "FORWARDED_NEW_CONTACT": "FORWARDED_NEW_CONTACT",
-        "INVALID_MAILBOX": "INVALID_MAILBOX",
-        "AUTO_REPLY": "AUTO_REPLY",
-        "HUMAN_REVIEW": "NEEDS_REVIEW",
-        "OTHER_HUMAN_REPLY": "NEEDS_REVIEW",
-        "PENDING": "NEEDS_REVIEW",
-    }.get(value, "NEEDS_REVIEW")
-
-
-def reply_category_label(category: str | None) -> str:
-    return {
-        "INTERESTED": "Interested",
-        "NOT_INTERESTED": "Not Interested",
-        "UNSUBSCRIBE": "Unsubscribe",
-        "FORWARDED_NEW_CONTACT": "Forwarded / New Contact",
-        "INVALID_MAILBOX": "Invalid / Old Mailbox",
-        "AUTO_REPLY": "Auto Reply",
-        "NEEDS_REVIEW": "Needs Review",
-    }.get(str(category or "").upper(), "Needs Review")
+def check_node_runtime() -> dict[str, Any]:
+    """Dependency check used by CLI validate/setup (no network or mailbox interaction)."""
+    if not RULES_PATH.is_file():
+        raise ConfigurationError(f"Authoritative reply rules not found at {RULES_PATH}")
+    if not shutil.which("node"):
+        raise ConfigurationError("Node.js is required to evaluate authoritative reply rules; install Node.js >= 18.")
+    return {"ok": True, "node": shutil.which("node"), "version": rule_version(), "rules": str(RULES_PATH)}

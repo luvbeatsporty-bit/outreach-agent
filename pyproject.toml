@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reusable-ai-sales-outreach-agent"
-version = "0.4.0"
-description = "Portable, configuration-driven AI sales outreach workflow"
+version = "1.0.0"
+description = "Autonomous AI Agent for tool-driven, approval-gated sales outreach"
 requires-python = ">=3.10"
 dependencies = []
 
@@ -13,7 +13,7 @@ dependencies = []
 openai = ["openai>=1.0"]
 
 [tool.setuptools]
-packages = ["app", "app.integrations"]
+packages = ["app", "app.integrations", "app.agent"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
