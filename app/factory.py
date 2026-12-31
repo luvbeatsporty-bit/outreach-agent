@@ -30,14 +30,29 @@ def _notification_provider():
     raise ValueError("NOTIFICATION_PROVIDER must be fake or feishu_webhook_test")
 
 
-def create_engine(db: Database, *, settings: ProviderSettings | None = None, openai_api_key: str | None = None) -> CampaignEngine:
-    settings = settings or ProviderSettings.from_env()
+def create_engine(db: Database) -> CampaignEngine:
+    settings = ProviderSettings.from_env()
     settings.validate()
     kwargs = {"email": _email_provider(), "notifications": _notification_provider(), "tracking": TrackingService(db, os.getenv("TRACKING_BASE_URL", "http://127.0.0.1:8080"))}
     if settings.provider_mode == "fake":
         return CampaignEngine(db, **kwargs)
-    if settings.provider_mode == "openai" and (openai_api_key or settings.openai_available):
-        client = OpenAIResponsesClient(db, settings, api_key=openai_api_key)
+    if settings.provider_mode == "ollama":
+        # Stage 4.0: all deterministic research/reply controls remain intact.
+        # Ollama only assists planning, email drafting and research summarization.
+        assist = None
+        if settings.ollama_model:
+            from .ollama_provider import OllamaClient, OllamaModelAssist
+            assist = OllamaModelAssist(OllamaClient(settings, db=db), settings=settings, db=db)
+        return CampaignEngine(
+            db,
+            search=NoAISearchProvider(),
+            research=NoAIResearchProvider(),
+            classifier=DeterministicReplyClassifier(),
+            model_assist=assist,
+            **kwargs,
+        )
+    if settings.openai_available:
+        client = OpenAIResponsesClient(db, settings)
         return CampaignEngine(
             db,
             search=OpenAISearchProvider(client, settings),

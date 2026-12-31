@@ -36,102 +36,54 @@ class ProviderSettings:
     email_model: str
     reply_model: str
     schema_model: str
+    # Stage 4.0: free local Ollama provider (defaults preserve backwards compatibility).
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = ""
+    ollama_timeout_seconds: float = 60.0
 
     @classmethod
     def from_env(cls) -> "ProviderSettings":
         load_local_env()
-        # AI_PROVIDER is the public Phase 2B name. PROVIDER_MODE remains a
+        # AI_PROVIDER is the public name. PROVIDER_MODE remains a
         # backwards-compatible alias for Phase 1/2A installations.
         # Treat an explicitly blank AI_PROVIDER as unset so older .env files
         # can deliberately defer to PROVIDER_MODE during a staged migration.
         explicit_mode = os.getenv("AI_PROVIDER", "").strip().lower()
         mode = explicit_mode or os.getenv("PROVIDER_MODE", "none").strip().lower()
+        # `test` is an explicit alias for the clearly labeled fake/test provider.
+        if mode == "test":
+            mode = "fake"
+        try:
+            timeout = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "60"))
+        except ValueError:
+            timeout = 60.0
         return cls(
             provider_mode=mode,
             research_model=os.getenv("RESEARCH_MODEL", "gpt-5-mini"),
             email_model=os.getenv("EMAIL_MODEL", "gpt-5-mini"),
             reply_model=os.getenv("REPLY_MODEL", "gpt-5-mini"),
             schema_model=os.getenv("SCHEMA_MODEL", "gpt-5-mini"),
+            ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip(),
+            ollama_model=os.getenv("OLLAMA_MODEL", "").strip(),
+            ollama_timeout_seconds=timeout,
         )
 
     @property
     def openai_available(self) -> bool:
         return self.provider_mode == "openai" and bool(os.getenv("OPENAI_API_KEY"))
 
+    @property
+    def ollama_available(self) -> bool:
+        return self.provider_mode == "ollama" and bool(self.ollama_model)
+
+    @property
+    def test_mode(self) -> bool:
+        """Fake/test providers are explicitly labeled; never presented as real AI."""
+        return self.provider_mode == "fake"
+
     def validate(self) -> None:
-        if self.provider_mode not in {"fake", "openai", "none"}:
-            raise ValueError("AI_PROVIDER (or legacy PROVIDER_MODE) must be fake, none, or openai")
-
-
-def test_send_daily_limit() -> int:
-    """Configured real Test Mode safety limit (Fake / Demo is excluded)."""
-    try:
-        return max(1, int(os.getenv("TEST_SEND_DAILY_LIMIT", "10")))
-    except ValueError:
-        return 10
-
-
-def test_recipient_limit() -> int:
-    """Maximum active Test Recipient resources per local workspace."""
-    try:
-        return max(1, int(os.getenv("TEST_RECIPIENT_LIMIT", "5")))
-    except ValueError:
-        return 5
-
-
-def production_pilot_enabled() -> bool:
-    """Global opt-in for real customer outreach; disabled by default."""
-    return os.getenv("PRODUCTION_PILOT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
-
-
-def production_pilot_daily_limit() -> int:
-    try:
-        return max(1, int(os.getenv("PRODUCTION_PILOT_DAILY_LIMIT", "20")))
-    except ValueError:
-        return 20
-
-
-def production_pilot_max_batch() -> int:
-    try:
-        return max(1, int(os.getenv("PRODUCTION_PILOT_MAX_BATCH", "5")))
-    except ValueError:
-        return 5
-
-
-def production_min_interval_seconds() -> int:
-    try:
-        return max(0, int(os.getenv("PRODUCTION_MIN_INTERVAL_SECONDS", "60")))
-    except ValueError:
-        return 60
-
-
-def reply_monitor_interval_seconds() -> int:
-    try:
-        return max(30, int(os.getenv("REPLY_MONITOR_INTERVAL_SECONDS", "300")))
-    except ValueError:
-        return 300
-
-
-def recent_activity_limit() -> int:
-    """Maximum number of visible Dashboard activity rows."""
-    try:
-        return max(1, int(os.getenv("RECENT_ACTIVITY_LIMIT", "20")))
-    except ValueError:
-        return 20
-
-
-def trash_retention_days() -> int:
-    """Retention period for ordinary user-managed data in Trash."""
-    try:
-        return max(1, int(os.getenv("TRASH_RETENTION_DAYS", "30")))
-    except ValueError:
-        return 30
-
-
-def tracking_gateway_url() -> str:
-    return os.getenv("TRACKING_GATEWAY_URL", "").strip().rstrip("/")
-
-
-def tracking_gateway_api_key() -> str:
-    """Runtime-only key. Never persist or include it in audit/log output."""
-    return os.getenv("TRACKING_GATEWAY_API_KEY", "").strip()
+        if self.provider_mode not in {"fake", "test", "openai", "none", "ollama"}:
+            raise ValueError("AI_PROVIDER (or legacy PROVIDER_MODE) must be fake, test, none, ollama, or openai")
+        if self.provider_mode == "ollama":
+            from .ollama_provider import validate_local_base_url
+            validate_local_base_url(self.ollama_base_url)

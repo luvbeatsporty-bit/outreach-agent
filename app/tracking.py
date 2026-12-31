@@ -1,125 +1,79 @@
+"""Stage 2C / AUD-P1-09: safe destination validation for tracking links and redirects."""
 from __future__ import annotations
 
-import secrets
+import os
 import uuid
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from .db import Database, json_dumps, utc_now
-from .url_utils import merge_tracking_utm, normalize_website_url
+from .db import Database, utc_now
+from .errors import ValidationError
+from .url_guard import validate_network_url
+
+
+def _private_allowed() -> bool:
+    return os.getenv("OUTREACH_ALLOW_PRIVATE_TRACKING_DESTINATIONS", "false").lower() == "true"
+
+
+def validate_destination_url(url: str, *, allow_private: bool | None = None,
+                             resolver: Callable[..., list[Any]] | None = None) -> str:
+    """Reject dangerous schemes, credentials and DNS-resolved internal targets."""
+    private_ok = _private_allowed() if allow_private is None else allow_private
+    try:
+        validate_network_url(url, allow_private=private_ok, strict_dns=False, resolver=resolver)
+    except ValidationError as exc:
+        # Preserve stable error messages expected by existing contract tests.
+        msg = str(exc)
+        if "control characters" in msg:
+            raise ValidationError("destination_url contains control characters") from exc
+        if "whitespace" in msg:
+            raise ValidationError("destination_url contains whitespace") from exc
+        if "Unsafe URL scheme" in msg:
+            raise ValidationError(f"Unsafe destination scheme: {urlsplit(url).scheme or '(empty)'}") from exc
+        if "non-empty host" in msg:
+            raise ValidationError("destination_url must have a non-empty host") from exc
+        if "embedded credentials" in msg:
+            raise ValidationError("destination_url must not contain embedded credentials") from exc
+        if "Internal/local" in msg:
+            raise ValidationError("Internal/local destinations are not allowed") from exc
+        if "Private/loopback" in msg or "resolves to" in msg:
+            raise ValidationError("Private/loopback/link-local destinations are not allowed") from exc
+        raise
+    return url
 
 
 class TrackingService:
-    """Offline tracking-token service.
-
-    Tracking tokens are the attribution source of truth.  Query parameters carry
-    only campaign-level UTM metadata and never embed contact, email, company ID,
-    or any other private lead identifier.
-    """
-
-    def __init__(self, db: Database, base_url: str = "https://tracking.invalid"):
+    def __init__(self, db: Database, base_url: str = "https://tracking.invalid",
+                 resolver: Callable[..., list[Any]] | None = None):
         self.db = db
-        self.base_url = normalize_website_url(base_url).rstrip("/")
+        self.base_url = base_url.rstrip("/")
+        self.resolver = resolver
 
-    def create_link(
-        self,
-        campaign_id: str,
-        destination_url: str,
-        *,
-        company_id: str | None = None,
-        contact_id: str | None = None,
-        country: str = "",
-        admin_level_1: str = "",
-        admin_level_2: str = "",
-        city: str = "",
-        customer_type: str = "",
-        template_id: str | None = None,
-        template_version: int | None = None,
-        sender_account_id: str | None = None,
-        campaign_name: str = "",
-        campaign_slug: str = "",
-        company_name: str = "",
-        website_resource_id: str | None = None,
-        research_snapshot: dict[str, Any] | None = None,
-        test_or_production: str = "PRODUCTION",
-    ) -> dict[str, str]:
-        """Create one cryptographically opaque, per-contact tracking token."""
-        mode = str(test_or_production or "PRODUCTION").upper()
-        if mode not in {"TEST", "PRODUCTION"}:
-            raise ValueError("tracking mode must be TEST or PRODUCTION")
-        base_destination = normalize_website_url(destination_url)
-        final_url = merge_tracking_utm(
-            base_destination,
-            campaign_slug=campaign_slug or campaign_id,
-            template_id=template_id,
-            template_version=template_version,
-        )
-        now = utc_now()
-        # token_urlsafe uses cryptographic OS randomness. The unique DB key is an
-        # additional guard against the already-negligible collision probability.
-        for _ in range(5):
-            token = secrets.token_urlsafe(24)
-            tracking_url = f"{self.base_url}/t/{token}"
-            try:
-                self.db.execute(
-                    "INSERT INTO tracking_links("
-                    "id,campaign_id,company_id,contact_id,destination_url,tracking_url,country,admin_level_1,admin_level_2,city,customer_type,template_id,template_version,sender_account_id,"
-                    "campaign_name,campaign_slug,company_name,website_resource_id,base_destination_url,resolved_destination_url,tracking_token,research_snapshot_json,test_or_production,created_at"
-                    ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        token, campaign_id, company_id, contact_id, final_url, tracking_url,
-                        country, admin_level_1, admin_level_2, city, customer_type, template_id,
-                        template_version, sender_account_id, campaign_name, campaign_slug or campaign_id,
-                        company_name, website_resource_id, base_destination, final_url, token,
-                        json_dumps(research_snapshot or {}), mode, now,
-                    ),
-                )
-                self.db.audit(
-                    "Tracking Link Generated", campaign_id, "tracking_link", token,
-                    {"destination_url": final_url, "test_or_production": mode, "campaign_slug": campaign_slug or campaign_id},
-                )
-                return {"id": token, "tracking_token": token, "tracking_url": tracking_url, "destination_url": final_url}
-            except Exception as exc:
-                # Do not hide a non-uniqueness storage failure. sqlite's text is
-                # intentionally checked narrowly so normal database errors fail.
-                if "UNIQUE constraint failed: tracking_links" not in str(exc):
-                    raise
-        raise RuntimeError("Could not generate a unique tracking token")
+    def create_link(self, campaign_id: str, destination_url: str, *, company_id: str | None = None, contact_id: str | None = None,
+                    country: str = "", admin_level_1: str = "", city: str = "", customer_type: str = "",
+                    template_id: str | None = None, template_version: int | None = None, sender_account_id: str | None = None) -> dict[str, str]:
+        validated = validate_destination_url(destination_url, resolver=self.resolver)
+        token = uuid.uuid4().hex
+        params = {"utm_source": "ai_outreach", "utm_medium": "email", "utm_campaign": campaign_id}
+        if template_id:
+            params["utm_content"] = template_id
+        parts = urlsplit(validated)
+        final_url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode({**dict(parse_qsl(parts.query)), **params}), parts.fragment))
+        tracking_url = f"{self.base_url}/c/{token}"
+        self.db.execute("INSERT INTO tracking_links(id,campaign_id,company_id,contact_id,destination_url,tracking_url,country,admin_level_1,city,customer_type,template_id,template_version,sender_account_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (token, campaign_id, company_id, contact_id, final_url, tracking_url, country, admin_level_1, city, customer_type, template_id, template_version, sender_account_id, utc_now()))
+        self.db.audit("Tracking Link Generated", campaign_id, "tracking_link", token, {"destination_url": final_url})
+        return {"id": token, "tracking_url": tracking_url, "destination_url": final_url}
 
     def click(self, token: str, user_agent: str = "fake-browser") -> str:
-        row = self.db.fetchone("SELECT * FROM tracking_links WHERE id=?", (token,))
+        row = self.db.fetchone("SELECT destination_url, campaign_id FROM tracking_links WHERE id=?", (token,))
         if not row:
             raise KeyError(token)
-        link = dict(row)
-        now = utc_now()
-        event_type = "TEST_CLICK" if link.get("test_or_production") == "TEST" else "PRODUCTION_CLICK"
-        campaign_snapshot = {
-            "campaign_id": link["campaign_id"], "campaign_name": link.get("campaign_name") or "",
-            "campaign_slug": link.get("campaign_slug") or link["campaign_id"],
-        }
-        geography_snapshot = {
-            "country": link.get("country") or "", "admin_level_1": link.get("admin_level_1") or "",
-            "admin_level_2": link.get("admin_level_2") or "", "city": link.get("city") or "",
-        }
-        # Keep legacy tracking_clicks populated for existing offline installations,
-        # while the new event table stores immutable attribution per click.
-        self.db.execute("INSERT INTO tracking_clicks(tracking_link_id,clicked_at,user_agent) VALUES(?,?,?)", (token, now, user_agent))
-        self.db.execute(
-            "INSERT INTO tracking_click_events("
-            "event_id,tracking_token_id,campaign_id,company_id,contact_id,clicked_at,campaign_snapshot_json,geography_snapshot_json,customer_type,template_id,template_version,sender_account_id,website_resource_id,event_type,user_agent"
-            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                f"click-{uuid.uuid4().hex}", token, link["campaign_id"], link.get("company_id"), link.get("contact_id"), now,
-                json_dumps(campaign_snapshot), json_dumps(geography_snapshot), link.get("customer_type") or "",
-                link.get("template_id"), link.get("template_version"), link.get("sender_account_id"),
-                link.get("website_resource_id"), event_type, user_agent,
-            ),
-        )
-        self.db.execute(
-            "UPDATE tracking_links SET click_count=COALESCE(click_count,0)+1,first_clicked_at=COALESCE(first_clicked_at,?),last_clicked_at=? WHERE id=?",
-            (now, now, token),
-        )
-        self.db.audit(
-            "Click Received", link["campaign_id"], "tracking_link", token,
-            {"event_type": event_type, "user_agent": user_agent},
-        )
-        return str(link["destination_url"])
+        try:
+            destination = validate_destination_url(row["destination_url"], resolver=self.resolver)
+        except ValidationError as exc:
+            self.db.audit("Unsafe Redirect Blocked", row["campaign_id"], "tracking_link", token, {"reason": str(exc)})
+            raise
+        self.db.execute("INSERT INTO tracking_clicks(tracking_link_id,clicked_at,user_agent) VALUES(?,?,?)", (token, utc_now(), user_agent[:300]))
+        self.db.audit("Click Received", row["campaign_id"], "tracking_link", token, {"user_agent": user_agent[:200]})
+        return destination
